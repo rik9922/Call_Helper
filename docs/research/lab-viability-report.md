@@ -164,3 +164,32 @@ $$
 - TRAI Zero IUC / Bill-and-Keep & Interconnection Frameworks — https://www.trai.gov.in / https://pib.gov.in
 - DoT Unified License (VNO) Guidelines — https://dot.gov.in
 - Meshenger Serverless Offline LAN P2P Calling Architecture — https://github.com/meshenger-app/meshenger-android
+
+---
+
+## 8. Tier 1: Zero-Internet Offline LAN Benchmarks (Phase 5A)
+
+Measured directly with real **DTLS-SRTP encrypted Opus** audio (`aiortc 1.18.0` + Chromium WebRTC, host-only LAN ICE, **zero STUN/TURN, zero Kamailio/Asterisk, zero public internet requests**):
+
+### 8.1 CLI Headless `aiortc` ↔ `aiortc` (`offline-lan/lan_peer.py --selftest`, 3.5 s 440 Hz tone)
+
+| Metric | Measured Value |
+| --- | --- |
+| UDP multicast discovery (`239.255.42.99`) | **`51.1 ms`** |
+| ICE + DTLS-SRTP connect time (host-only) | **`56.9 ms`** |
+| Negotiated codec | **`audio/opus`** (48 kHz) |
+| Packets TX / RX (each peer, 3.5 s) | **`176 / 176`** (`0` lost, **`0.0%`** loss) |
+| Payload bytes TX / RX (each peer) | **`52,828 B`** (`300.2 B/pkt`, **`120.7 kbps`** `aiortc` default Opus music/tone profile) |
+| Decoded audio frames / nonzero RMS frames | **`172 / 172`** (`lastRms = 1671.47`, `peakRms = 1688.12`) |
+
+### 8.2 Browser ↔ Browser HTTPS (`offline-lan/test_lan_webrtc.mjs`, `mkcert` TLS)
+
+| Peer | ICE State | Codec | RTT | TX Packets / Bytes | RX Packets / Bytes | Derived Payload Bitrate (TX / RX) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Browser A (`alice-browser`)** | `connected` | `audio/opus` | **`0 ms`** | `102 pkts / 5,387 B` | `102 pkts / 5,087 B` | **`21.1 kbps / 20.0 kbps`** |
+| **Browser B (`bob-browser`)** | `connected` | `audio/opus` | **`0 ms`** | `124 pkts / 6,168 B` | `124 pkts / 6,943 B` | **`19.9 kbps / 22.4 kbps`** |
+
+- **Offline integrity:** Confirmed **`0` outbound public internet requests** from either browser context.
+- **Console / page errors:** **`0`** (including inline SVG data-URI favicon + `/favicon.ico` `204`).
+- **Baseline git tag:** `v0.4.5-hardened-lab` (`06cfa6d`) locked after fixing parallel-forked `billsec = 0` via `DIALEDTIME` / `ANSWEREDTIME` in `extensions.conf` (CDR #53: `1004 → 1001`, `ANSWERED`, `duration_sec = 7`, `billsec = 4`, `₹0.0000`).
+
