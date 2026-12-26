@@ -335,3 +335,32 @@ Executed via `web-dialer/scripts/test-phase8-turn-relay.mjs` with **both** Mac (
 ### 11.3 Regression & Unplugged Cross-Wi-Fi Field Kit
 - `infra/scripts/cross_wifi_diagnostics.py` monitors Tailscale status/peers, Asterisk `pjsip show contacts`, Coturn allocation/relay events, Control API health, and recent CDR routes.
 - Full regressions passed: **`kamailio -c` → `config file ok`**, **`pytest -q` → `9 passed in 0.47s`**, **`tsc --noEmit` → `TSC_OK`**.
+
+---
+
+## 12. Phase 10: Native Android APK Lock-Screen Benchmarks (`com.callhelper.wifiphone`)
+
+*(Numbered Section 12 because Section 11 covers Phase 8 Coturn TURN relay benchmarks.)*
+
+Built standalone Kotlin + Jetpack Compose APK (`mobile-app/android/`, AGP `9.0.1`, Gradle `9.6.1`, JDK `17.0.20.1`, `targetSdk = 34`, `minSdk = 26`, `compileSdk = 36`) using `androidx.core:core-telecom:1.1.0`, `io.github.webrtc-sdk:android:150.7871.10`, and a pure-Kotlin RFC 7118 SIP-over-WSS client (`OkHttp`).
+
+### 12.1 Zero-Cost & Local TLS Trust Profile
+- **₹0 Android-only build** (no Apple \$99/yr developer fee, no Google Play/paid SDKs, no Firebase `google-services.json` required for local lab; clean `FcmWakeupHook` ready for free Firebase Spark later).
+- **Zero `adb reverse`:** Local `mkcert` root CA (`rootCA.pem`) is copied at build time to gitignored `res/raw/callhelper_root_ca.pem` and trusted natively via `network_security_config.xml`.
+- **Radio power-save mitigation:** `CallForegroundService` acquires `WifiManager.WIFI_MODE_FULL_LOW_LATENCY` during active calls, reducing Android 2.4 GHz uplink burst loss from **`20.75–22.43%` (browser Chrome)** down to **`1.43%` (native APK)**!
+
+### 12.2 Live Locked-Screen Hardware Proof (`mobile-app/scripts/test-android-apk-locked-ring.mjs`)
+
+| Metric | Measured Value |
+| --- | --- |
+| APK Build (`gradle assembleDebug`) | **`BUILD SUCCESSFUL in 10s`** (`62 MB` debug APK; `RECORD_AUDIO`, `POST_NOTIFICATIONS`, `USE_FULL_SCREEN_INTENT` all `granted=true`) |
+| Device / OS / SIM State | `22021211RI` (POCO F4 5G), Android `14` (SDK `34`), **`ABSENT,ABSENT`** (SIM-less) |
+| Direct Wi-Fi Registration (`adb reverse --remove-all`) | **PASS** — `1002` `Avail`, `RTT = 38.283 ms` directly over `wlan0` → `192.168.1.38` |
+| Locked State Before Call | `mWakefulness=Dozing` (`KEYCODE_SLEEP`) |
+| Wake Latency (`INVITE` → `mWakefulness=Awake`) | **`579 ms`** *(prior run: **`155 ms`**; `6,113 ms` from click includes Mac Chromium ICE gather)* |
+| Native Android Telecom Registration (`dumpsys telecom`) | **PASS** — `Call id=0fd5dd71-a798-409d-aaf7-ae7dffeb1085`, `state=RINGING`, `voip=true`, `isCoreTelecomAccount=true` |
+| Mac (`1001`) WebRTC Telemetry | `ice=connected`, `codec=audio/opus`, `rtt=0 ms`, **`loss=1.43%`**, `tx=300 pkts (17,902 B)`, `rx=276 pkts (20,456 B)` |
+| Native Android APK (`1002`) `RTCStats` | `ice=connected`, `codec=audio/opus`, `tx=262 pkts`, `rx=274 pkts`, **`rtt=21.0 ms`** |
+| PostgreSQL CDR Row | **`138 \| 1001 \| 1002 \| ROUTE_FREE_IP \| ANSWERED \| billsec=6 \| 0.0000`** |
+
+> **Key fix during Phase 10 verification:** First locked answer attempt sent `m=audio 9 / c=IN IP4 0.0.0.0` (0 ICE candidates) because the 2 s gather cap expired before Android Wi-Fi emitted its first candidate after waking from Doze. Waiting up to 4.5 s for `firstCandidate` + a 600 ms grace window fixed SDP gathering permanently (`ICE -> connected` in `303 ms`).

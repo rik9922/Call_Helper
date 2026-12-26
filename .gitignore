@@ -10,6 +10,10 @@ infra/certs/*.pem
 infra/certs/*.key
 infra/certs/*.crt
 infra/certs/*.p12
+mobile-app/android/app/src/main/res/raw/*.pem
+mobile-app/android/app/build/
+mobile-app/android/build/
+mobile-app/android/.gradle/
 
 # Packet captures & debug artifacts
 *.pcap

@@ -1,0 +1,439 @@
+package com.callhelper.wifiphone.telecom
+
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Person
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.net.wifi.WifiManager
+import android.os.Binder
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.ServiceCompat
+import com.callhelper.wifiphone.CallHelperApp
+import com.callhelper.wifiphone.net.CallPhase
+import com.callhelper.wifiphone.net.ControlApiClient
+import com.callhelper.wifiphone.net.PhoneUiState
+import com.callhelper.wifiphone.net.SipCredentials
+import com.callhelper.wifiphone.sip.SipWssClient
+import com.callhelper.wifiphone.ui.IncomingCallActivity
+import com.callhelper.wifiphone.ui.MainActivity
+import com.callhelper.wifiphone.webrtc.WebRtcAudioEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * Foreground Service keeping SIM-less Wi-Fi SIP/WSS signaling alive, holding
+ * WIFI_MODE_FULL_LOW_LATENCY during active calls (eliminating 2.4 GHz DTIM
+ * power-save packet loss!), registering incoming calls with Jetpack Core-Telecom,
+ * and firing full-screen lock-screen notifications.
+ */
+class CallForegroundService : Service(), SipWssClient.Listener {
+
+    inner class LocalBinder : Binder() {
+        val service: CallForegroundService get() = this@CallForegroundService
+    }
+
+    private val binder = LocalBinder()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    lateinit var apiClient: ControlApiClient
+        private set
+    private lateinit var webrtc: WebRtcAudioEngine
+    private lateinit var telecom: CallTelecomManager
+    private lateinit var wakeLock: PowerManager.WakeLock
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var ringtone: Ringtone? = null
+
+    private var sipClient: SipWssClient? = null
+    private var currentCreds: SipCredentials? = null
+    private var incomingCallId: String? = null
+    private var incomingOfferSdp: String? = null
+    @Volatile
+    private var isAnswering: Boolean = false
+    private var statsJob: Job? = null
+    private var callStartMs: Long = 0L
+
+    private val _uiState = MutableStateFlow(PhoneUiState())
+    val uiState: StateFlow<PhoneUiState> = _uiState.asStateFlow()
+
+    override fun onCreate() {
+        super.onCreate()
+        apiClient = ControlApiClient(_uiState.value.serverHost)
+        webrtc = WebRtcAudioEngine(this)
+        telecom = CallTelecomManager(this)
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        @Suppress("DEPRECATION")
+        wakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+            "callhelper:ring_wakelock"
+        )
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        wifiLock = wm.createWifiLock(lockMode, "callhelper:low_latency_voip").apply {
+            setReferenceCounted(false)
+        }
+        startFgNotification("SIM-less Wi-Fi calling idle")
+        Log.i(TAG, "CallForegroundService created")
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_ANSWER -> answerIncoming()
+            ACTION_DECLINE -> declineIncoming()
+            ACTION_HANGUP -> hangupCall()
+            ACTION_AUTO_LOGIN -> {
+                val host = intent.getStringExtra("server_host") ?: "192.168.1.38"
+                val acct = intent.getStringExtra("account") ?: return START_STICKY
+                val pass = intent.getStringExtra("password") ?: return START_STICKY
+                serviceScope.launch {
+                    try {
+                        loginAndConnect(host, acct, pass)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Auto-login failed: ${e.message}")
+                        _uiState.update { it.copy(lastEvent = "Login error: ${e.message}") }
+                    }
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun startFgNotification(statusText: String) {
+        val openIntent = Intent(this, MainActivity::class.java)
+        val pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE)
+        val notif = Notification.Builder(this, CallHelperApp.CHANNEL_SERVICE)
+            .setContentTitle("Call_Helper Wi-Fi Phone")
+            .setContentText(statusText)
+            .setSmallIcon(android.R.drawable.sym_call_outgoing)
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build()
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIF_FG_ID, notif, fgsType)
+    }
+
+    fun updateServerHost(host: String) {
+        apiClient.setHost(host)
+        _uiState.update { it.copy(serverHost = host) }
+    }
+
+    suspend fun loginAndConnect(host: String, identifier: String, password: String) {
+        apiClient.setHost(host)
+        val sub = apiClient.login(identifier, password)
+        val (activeCli, nums) = apiClient.getNumbers()
+        val creds = apiClient.getSipCredentials()
+        currentCreds = creds
+        _uiState.update {
+            it.copy(
+                serverHost = host,
+                isLoggedIn = true,
+                subscriber = sub,
+                numbers = nums,
+                activeCli = activeCli.ifBlank { sub.accountCode },
+                lastEvent = "Connecting WSS ${creds.wssUrl}",
+            )
+        }
+        sipClient?.disconnect()
+        sipClient = SipWssClient(creds, this).also { it.connect() }
+    }
+
+    suspend fun switchCli(numberId: String) {
+        apiClient.setActiveCli(numberId)
+        val (activeCli, nums) = apiClient.getNumbers()
+        _uiState.update { it.copy(activeCli = activeCli, numbers = nums, lastEvent = "Switched CLI -> $activeCli") }
+    }
+
+    fun placeCall(target: String) {
+        val creds = currentCreds ?: return
+        val client = sipClient ?: return
+        val cli = _uiState.value.activeCli
+        _uiState.update { it.copy(callPhase = CallPhase.OUTGOING, remoteParty = target, lastEvent = "Dialing $target…") }
+        wifiLock?.acquire()
+        serviceScope.launch {
+            try {
+                val offerSdp = webrtc.createOfferSdp(creds.iceServers) { ice ->
+                    _uiState.update { s -> s.copy(stats = s.stats.copy(iceState = ice)) }
+                }
+                client.placeInvite(target, offerSdp, cli)
+            } catch (e: Exception) {
+                Log.e(TAG, "placeCall failed: ${e.message}")
+                resetCallState("Call error: ${e.message}")
+            }
+        }
+    }
+
+    fun answerIncoming() {
+        val callId = incomingCallId ?: return
+        val offerSdp = incomingOfferSdp ?: return
+        val creds = currentCreds ?: return
+        val client = sipClient ?: return
+        if (isAnswering || _uiState.value.callPhase == CallPhase.ESTABLISHED) {
+            Log.d(TAG, "Ignoring duplicate answerIncoming() for callId=$callId")
+            return
+        }
+        isAnswering = true
+        stopRingtone()
+        cancelIncomingNotification()
+        wifiLock?.acquire()
+        serviceScope.launch {
+            try {
+                val answerSdp = webrtc.createAnswerSdp(offerSdp, creds.iceServers) { ice ->
+                    _uiState.update { s -> s.copy(stats = s.stats.copy(iceState = ice)) }
+                }
+                client.answerIncoming(callId, answerSdp)
+                telecom.markActive()
+                callStartMs = System.currentTimeMillis()
+                _uiState.update { it.copy(callPhase = CallPhase.ESTABLISHED, lastEvent = "Connected (Opus)") }
+                startStatsLoop()
+            } catch (e: Exception) {
+                Log.e(TAG, "answerIncoming failed: ${e.message}")
+                resetCallState("Answer error: ${e.message}")
+            }
+        }
+    }
+
+    fun declineIncoming() {
+        val callId = incomingCallId ?: return
+        stopRingtone()
+        cancelIncomingNotification()
+        sipClient?.rejectIncoming(callId)
+        telecom.markDisconnected(local = true)
+        resetCallState("Declined")
+    }
+
+    fun hangupCall() {
+        stopRingtone()
+        cancelIncomingNotification()
+        sipClient?.hangup()
+        telecom.markDisconnected(local = true)
+        resetCallState("Call ended")
+    }
+
+    fun toggleMute() {
+        val next = !_uiState.value.isMuted
+        webrtc.setMuted(next)
+        _uiState.update { it.copy(isMuted = next) }
+    }
+
+    fun toggleSpeaker() {
+        val next = !_uiState.value.isSpeaker
+        webrtc.setSpeakerphone(next)
+        _uiState.update { it.copy(isSpeaker = next) }
+    }
+
+    fun logout() {
+        hangupCall()
+        sipClient?.disconnect()
+        sipClient = null
+        currentCreds = null
+        apiClient.jwtToken = null
+        _uiState.update { PhoneUiState(serverHost = it.serverHost) }
+        startFgNotification("Signed out")
+    }
+
+    // ---- SipWssClient.Listener ----
+
+    override fun onRegistrationChanged(status: String, detail: String) {
+        Log.i(TAG, "SIP REG -> $status ($detail)")
+        _uiState.update { it.copy(regStatus = status, lastEvent = detail) }
+        startFgNotification("${_uiState.value.subscriber?.accountCode ?: ""} · $status")
+    }
+
+    override fun onIncomingInvite(callId: String, fromParty: String, sdpOffer: String) {
+        if (incomingCallId == callId) {
+            Log.d(TAG, "Ignoring re-INVITE / duplicate INVITE for callId=$callId")
+            return
+        }
+        Log.i(TAG, "INCOMING INVITE callId=$callId from=$fromParty")
+        incomingCallId = callId
+        incomingOfferSdp = sdpOffer
+        isAnswering = false
+        _uiState.update {
+            it.copy(
+                callPhase = CallPhase.INCOMING,
+                remoteParty = fromParty,
+                lastEvent = "Incoming call from $fromParty",
+            )
+        }
+        // Wake CPU/screen FIRST so locked SIM-less phones illuminate in < 1 second
+        if (!wakeLock.isHeld) wakeLock.acquire(35_000L)
+        wifiLock?.acquire()
+        val fullIntent = Intent(this, IncomingCallActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra("caller", fromParty)
+        }
+        try {
+            startActivity(fullIntent)
+        } catch (e: Exception) {
+            Log.w(TAG, "startActivity(IncomingCallActivity) warning: ${e.message}")
+        }
+        showFullScreenIncomingNotification(fromParty)
+        playRingtone()
+        telecom.registerIncomingCall(
+            callerDisplay = fromParty,
+            callerAddress = fromParty,
+            onAnswer = { answerIncoming() },
+            onDisconnect = { declineIncoming() },
+        )
+    }
+
+    override fun onOutgoingAnswered(callId: String, sdpAnswer: String) {
+        serviceScope.launch {
+            try {
+                webrtc.applyRemoteAnswerSdp(sdpAnswer)
+                callStartMs = System.currentTimeMillis()
+                _uiState.update { it.copy(callPhase = CallPhase.ESTABLISHED, lastEvent = "Connected (Opus)") }
+                startStatsLoop()
+            } catch (e: Exception) {
+                Log.e(TAG, "applyRemoteAnswer failed: ${e.message}")
+            }
+        }
+    }
+
+    override fun onCallEnded(callId: String, reason: String) {
+        Log.i(TAG, "Call ended callId=$callId reason=$reason")
+        stopRingtone()
+        cancelIncomingNotification()
+        telecom.markDisconnected(local = false)
+        resetCallState(reason)
+    }
+
+    private fun startStatsLoop() {
+        statsJob?.cancel()
+        statsJob = serviceScope.launch {
+            while (_uiState.value.callPhase == CallPhase.ESTABLISHED) {
+                val snap = webrtc.readStats()
+                val dur = ((System.currentTimeMillis() - callStartMs) / 1000L).toInt().coerceAtLeast(0)
+                _uiState.update { it.copy(stats = snap, durationSec = dur) }
+                Log.d(TAG, "RTCStats ice=${snap.iceState} codec=${snap.codec} tx=${snap.packetsSent} rx=${snap.packetsReceived} rtt=${snap.rttMs}ms")
+                delay(1000L)
+            }
+        }
+    }
+
+    private fun resetCallState(reason: String) {
+        statsJob?.cancel()
+        statsJob = null
+        incomingCallId = null
+        incomingOfferSdp = null
+        isAnswering = false
+        webrtc.close()
+        if (wakeLock.isHeld) wakeLock.release()
+        if (wifiLock?.isHeld == true) wifiLock?.release()
+        _uiState.update {
+            it.copy(
+                callPhase = CallPhase.IDLE,
+                remoteParty = "",
+                isMuted = false,
+                isSpeaker = false,
+                durationSec = 0,
+                lastEvent = reason,
+            )
+        }
+    }
+
+    private fun playRingtone() {
+        try {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            ringtone = RingtoneManager.getRingtone(applicationContext, uri)?.apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) isLooping = true
+                play()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Ringtone warning: ${e.message}")
+        }
+    }
+
+    private fun stopRingtone() {
+        try { ringtone?.stop() } catch (_: Exception) {}
+        ringtone = null
+    }
+
+    private fun showFullScreenIncomingNotification(caller: String) {
+        val fullIntent = Intent(this, IncomingCallActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra("caller", caller)
+        }
+        val fullPi = PendingIntent.getActivity(this, 10, fullIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val ansPi = PendingIntent.getService(
+            this, 11, Intent(this, CallForegroundService::class.java).apply { action = ACTION_ANSWER },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val decPi = PendingIntent.getService(
+            this, 12, Intent(this, CallForegroundService::class.java).apply { action = ACTION_DECLINE },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val person = Person.Builder().setName(caller).setImportant(true).build()
+            Notification.Builder(this, CallHelperApp.CHANNEL_INCOMING)
+                .setSmallIcon(android.R.drawable.sym_call_incoming)
+                .setStyle(Notification.CallStyle.forIncomingCall(person, decPi, ansPi))
+                .setFullScreenIntent(fullPi, true)
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .build()
+        } else {
+            Notification.Builder(this, CallHelperApp.CHANNEL_INCOMING)
+                .setSmallIcon(android.R.drawable.sym_call_incoming)
+                .setContentTitle("Incoming Free Call")
+                .setContentText(caller)
+                .setFullScreenIntent(fullPi, true)
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .build()
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_INCOMING_ID, notif)
+    }
+
+    private fun cancelIncomingNotification() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(NOTIF_INCOMING_ID)
+    }
+
+    override fun onDestroy() {
+        stopRingtone()
+        sipClient?.disconnect()
+        webrtc.close()
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val TAG = "CallHelperService"
+        private const val NOTIF_FG_ID = 1001
+        private const val NOTIF_INCOMING_ID = 2001
+        const val ACTION_ANSWER = "com.callhelper.wifiphone.ACTION_ANSWER"
+        const val ACTION_DECLINE = "com.callhelper.wifiphone.ACTION_DECLINE"
+        const val ACTION_HANGUP = "com.callhelper.wifiphone.ACTION_HANGUP"
+        const val ACTION_AUTO_LOGIN = "com.callhelper.wifiphone.ACTION_AUTO_LOGIN"
+    }
+}

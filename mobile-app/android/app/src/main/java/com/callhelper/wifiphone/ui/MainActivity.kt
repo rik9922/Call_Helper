@@ -1,0 +1,389 @@
+package com.callhelper.wifiphone.ui
+
+import android.Manifest
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.callhelper.wifiphone.net.CallPhase
+import com.callhelper.wifiphone.net.KeystoreEd25519
+import com.callhelper.wifiphone.net.PhoneUiState
+import com.callhelper.wifiphone.net.RoutePreview
+import com.callhelper.wifiphone.telecom.CallForegroundService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+
+    private var boundService by mutableStateOf<CallForegroundService?>(null)
+    private var bound = false
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val binder = service as CallForegroundService.LocalBinder
+            boundService = binder.service
+            bound = true
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            boundService = null
+            bound = false
+        }
+    }
+
+    private val permLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val perms = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        permLauncher.launch(perms.toTypedArray())
+
+        val svcIntent = Intent(this, CallForegroundService::class.java)
+        startForegroundService(svcIntent)
+        bindService(svcIntent, connection, Context.BIND_AUTO_CREATE)
+
+        setContent {
+            MaterialTheme {
+                Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFFF8FAFC)) {
+                    val svc = boundService
+                    if (svc == null) {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text("Starting Call_Helper service…", color = Color(0xFF64748B))
+                        }
+                    } else {
+                        CallHelperScreen(svc)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        if (bound) {
+            unbindService(connection)
+            bound = false
+        }
+        super.onDestroy()
+    }
+}
+
+@Composable
+private fun CallHelperScreen(service: CallForegroundService) {
+    val state by service.uiState.collectAsState()
+    val scope = rememberCoroutineScope()
+
+    if (!state.isLoggedIn) {
+        LoginView(
+            defaultHost = state.serverHost,
+            statusEvent = state.lastEvent,
+            onLogin = { host, id, pw ->
+                scope.launch(Dispatchers.IO) {
+                    service.loginAndConnect(host, id, pw)
+                }
+            },
+        )
+    } else {
+        DialerView(service, state)
+    }
+}
+
+@Composable
+private fun LoginView(
+    defaultHost: String,
+    statusEvent: String,
+    onLogin: (String, String, String) -> Unit,
+) {
+    var host by remember { mutableStateOf(defaultHost) }
+    var account by remember { mutableStateOf("1002") }
+    var password by remember { mutableStateOf("") }
+    var keyFp by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        keyFp = runCatching { KeystoreEd25519.deviceFingerprint() }.getOrDefault("unavailable")
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text("Call_Helper", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
+        Text("SIM-less Wi-Fi Phone · Zero SMS OTP · ₹0 Lab", fontSize = 13.sp, color = Color(0xFF64748B))
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = { host = it },
+                    label = { Text("Mac Wi-Fi / Tailscale IP") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = account,
+                    onValueChange = { account = it },
+                    label = { Text("Account ID or Email") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = { onLogin(host, account, password) },
+                    enabled = account.isNotBlank() && password.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Sign In & Register WSS")
+                }
+                Text(
+                    "Android Keystore ID: $keyFp (Zero SMS / SIM required)",
+                    fontSize = 11.sp,
+                    color = Color(0xFF64748B),
+                    fontFamily = FontFamily.Monospace,
+                )
+                Text(statusEvent, fontSize = 11.sp, color = Color(0xFF475569))
+            }
+        }
+    }
+}
+
+@Composable
+private fun DialerView(service: CallForegroundService, state: PhoneUiState) {
+    val scope = rememberCoroutineScope()
+    var target by remember { mutableStateOf("") }
+    var route by remember { mutableStateOf<RoutePreview?>(null) }
+    var cliMenuOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(target, state.subscriber?.accountCode) {
+        val cleaned = target.trim()
+        if (cleaned.isBlank()) {
+            route = null
+            return@LaunchedEffect
+        }
+        delay(250)
+        val preview = withContext(Dispatchers.IO) {
+            runCatching {
+                service.apiClient.resolveRoute(cleaned, state.subscriber?.accountCode ?: "1002")
+            }.getOrNull()
+        }
+        route = preview
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column {
+                Text("Account ${state.subscriber?.accountCode}", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color(0xFF0F172A))
+                Text(state.serverHost, fontSize = 12.sp, color = Color(0xFF64748B), fontFamily = FontFamily.Monospace)
+            }
+            val badgeBg = if (state.regStatus == "REGISTERED") Color(0xFFECFDF5) else Color(0xFFFEF3C7)
+            val badgeFg = if (state.regStatus == "REGISTERED") Color(0xFF065F46) else Color(0xFF92400E)
+            Text(
+                text = state.regStatus,
+                color = badgeFg,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .background(badgeBg, RoundedCornerShape(99.dp))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
+
+        // Multi-number CLI switcher
+        Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
+            Column(modifier = Modifier.padding(16.dp).fillMaxWidth()) {
+                Text("OUTBOUND CALLER ID", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedButton(onClick = { cliMenuOpen = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text(state.activeCli.ifBlank { "Default" }, fontFamily = FontFamily.Monospace)
+                }
+                DropdownMenu(expanded = cliMenuOpen, onDismissRequest = { cliMenuOpen = false }) {
+                    state.numbers.forEach { num ->
+                        DropdownMenuItem(
+                            text = { Text("${num.numberE164} — ${num.label}") },
+                            onClick = {
+                                cliMenuOpen = false
+                                scope.launch(Dispatchers.IO) { runCatching { service.switchCli(num.id) } }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Dialer or Active Call Card
+        Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
+            Column(modifier = Modifier.padding(16.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                when (state.callPhase) {
+                    CallPhase.IDLE -> {
+                        OutlinedTextField(
+                            value = target,
+                            onValueChange = { target = it },
+                            label = { Text("Extension or +91 Number") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        route?.let { r ->
+                            val label = when {
+                                r.routeDecision == "ROUTE_FREE_IP" && r.ipOnline == false && r.fallbackNumber.isNotBlank() ->
+                                    "Failover → ${r.fallbackNumber}"
+                                r.routeDecision == "ROUTE_FREE_IP" -> "Free IP ₹0"
+                                r.routeDecision == "ROUTE_BLOCKED_PSTN" -> "Blocked (Guardrail)"
+                                else -> "Carrier (₹${r.costPerMinInr}/min sim)"
+                            }
+                            Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF047857))
+                        }
+                        Button(
+                            onClick = { service.placeCall(target) },
+                            enabled = target.isNotBlank() && state.regStatus == "REGISTERED",
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Call Now")
+                        }
+                    }
+
+                    CallPhase.INCOMING -> {
+                        Text("Incoming Call from ${state.remoteParty}", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = { service.answerIncoming() },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Answer") }
+                            Button(
+                                onClick = { service.declineIncoming() },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                modifier = Modifier.weight(1f),
+                            ) { Text("Decline") }
+                        }
+                    }
+
+                    CallPhase.OUTGOING, CallPhase.ESTABLISHED -> {
+                        Text(
+                            if (state.callPhase == CallPhase.OUTGOING) "Calling ${state.remoteParty}…" else "Connected: ${state.remoteParty} (${state.durationSec}s)",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { service.toggleMute() }, modifier = Modifier.weight(1f)) {
+                                Text(if (state.isMuted) "Unmute" else "Mute")
+                            }
+                            OutlinedButton(onClick = { service.toggleSpeaker() }, modifier = Modifier.weight(1f)) {
+                                Text(if (state.isSpeaker) "Earpiece" else "Speaker")
+                            }
+                        }
+                        Button(
+                            onClick = { service.hangupCall() },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Hangup") }
+                    }
+                }
+            }
+        }
+
+        // Live WebRTC Telemetry
+        Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
+            Column(modifier = Modifier.padding(16.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("LIVE WEBRTC TELEMETRY", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
+                Text(
+                    "ICE: ${state.stats.iceState} · Codec: ${state.stats.codec} · RTT: ${state.stats.rttMs ?: "-"} ms",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                Text(
+                    "TX: ${state.stats.packetsSent} pkts · RX: ${state.stats.packetsReceived} pkts · Loss: ${state.stats.packetLossPct}%",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                Text(state.lastEvent, fontSize = 11.sp, color = Color(0xFF64748B))
+            }
+        }
+
+        OutlinedButton(onClick = { service.logout() }, modifier = Modifier.fillMaxWidth()) {
+            Text("Sign Out")
+        }
+    }
+}

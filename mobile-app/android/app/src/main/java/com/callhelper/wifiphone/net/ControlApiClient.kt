@@ -1,0 +1,145 @@
+package com.callhelper.wifiphone.net
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+/**
+ * Talks directly to Call_Helper control-api via the Mac's mkcert HTTPS endpoint
+ * (https://<serverHost>:3000/api/v1/...). Zero adb reverse required.
+ * Platform TrustManager automatically trusts res/raw/callhelper_root_ca.pem.
+ */
+class ControlApiClient(private var serverHost: String) {
+
+    private val jsonType = "application/json; charset=utf-8".toMediaType()
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    var jwtToken: String? = null
+
+    fun setHost(host: String) {
+        serverHost = host.trim()
+    }
+
+    private fun baseUrl(): String = "https://$serverHost:3000"
+
+    private fun reqBuilder(path: String): Request.Builder {
+        val b = Request.Builder().url("${baseUrl()}$path")
+        jwtToken?.let { b.header("Authorization", "Bearer $it") }
+        return b
+    }
+
+    fun login(identifier: String, password: String): SubscriberInfo {
+        val body = JSONObject()
+            .put("identifier", identifier.trim())
+            .put("password", password)
+            .toString()
+            .toRequestBody(jsonType)
+        http.newCall(Request.Builder().url("${baseUrl()}/api/v1/auth/login").post(body).build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IllegalStateException("Login failed (${resp.code}): $raw")
+            val obj = JSONObject(raw)
+            jwtToken = obj.getString("access_token")
+            val s = obj.getJSONObject("subscriber")
+            return SubscriberInfo(
+                id = s.getString("id"),
+                accountCode = s.getString("account_code"),
+                displayName = s.optString("display_name", s.getString("account_code")),
+                sipUsername = s.getString("sip_username"),
+            )
+        }
+    }
+
+    fun getNumbers(): Pair<String, List<VirtualNumberItem>> {
+        http.newCall(reqBuilder("/api/v1/numbers").get().build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IllegalStateException("Numbers failed (${resp.code}): $raw")
+            val obj = JSONObject(raw)
+            val activeCli = obj.optString("active_cli", "")
+            val arr = obj.optJSONArray("numbers") ?: JSONArray()
+            val list = buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.getJSONObject(i)
+                    add(
+                        VirtualNumberItem(
+                            id = item.getString("id"),
+                            numberE164 = item.getString("number_e164"),
+                            numberType = item.optString("number_type", "virtual_did"),
+                            label = item.optString("label", "Line"),
+                            isDefaultCli = item.optBoolean("is_default_cli", false),
+                        )
+                    )
+                }
+            }
+            return activeCli to list
+        }
+    }
+
+    fun setActiveCli(numberId: String) {
+        val empty = "{}".toRequestBody(jsonType)
+        http.newCall(reqBuilder("/api/v1/numbers/$numberId/active-cli").post(empty).build()).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Switch CLI failed (${resp.code})")
+        }
+    }
+
+    fun resolveRoute(target: String, caller: String): RoutePreview {
+        val tEnc = URLEncoder.encode(target.trim(), "UTF-8")
+        val cEnc = URLEncoder.encode(caller.trim(), "UTF-8")
+        http.newCall(reqBuilder("/api/v1/route/resolve?target=$tEnc&caller=$cEnc&log_cdr=false").get().build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                return RoutePreview("ROUTE_BLOCKED_PSTN", 0.0)
+            }
+            val obj = JSONObject(raw)
+            val online = if (obj.isNull("ip_online")) null else obj.optBoolean("ip_online")
+            return RoutePreview(
+                routeDecision = obj.optString("route_decision", "ROUTE_FREE_IP"),
+                costPerMinInr = obj.optDouble("cost_per_min_inr", 0.0),
+                fallbackNumber = obj.optString("fallback_number", ""),
+                ipOnline = online,
+            )
+        }
+    }
+
+    fun getSipCredentials(): SipCredentials {
+        val hEnc = URLEncoder.encode(serverHost, "UTF-8")
+        http.newCall(reqBuilder("/api/v1/auth/sip-credentials?host=$hEnc").get().build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IllegalStateException("SIP creds failed (${resp.code}): $raw")
+            val obj = JSONObject(raw)
+            val iceArr = obj.optJSONArray("ice_servers") ?: JSONArray()
+            val iceList = buildList {
+                for (i in 0 until iceArr.length()) {
+                    val item = iceArr.getJSONObject(i)
+                    val urls = item.optString("urls")
+                    if (urls.isNotBlank()) {
+                        add(
+                            SipIceServer(
+                                urls = urls,
+                                username = item.optString("username").takeIf { it.isNotBlank() },
+                                credential = item.optString("credential").takeIf { it.isNotBlank() },
+                            )
+                        )
+                    }
+                }
+            }
+            return SipCredentials(
+                sipUsername = obj.getString("sip_username"),
+                sipPassword = obj.getString("sip_password"),
+                sipDomain = obj.getString("sip_domain"),
+                sipUri = obj.getString("sip_uri"),
+                wssUrl = obj.getString("wss_url"),
+                iceServers = iceList,
+            )
+        }
+    }
+}

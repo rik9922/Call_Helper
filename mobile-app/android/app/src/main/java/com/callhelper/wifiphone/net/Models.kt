@@ -1,0 +1,72 @@
+package com.callhelper.wifiphone.net
+
+data class SubscriberInfo(
+    val id: String,
+    val accountCode: String,
+    val displayName: String,
+    val sipUsername: String,
+)
+
+data class VirtualNumberItem(
+    val id: String,
+    val numberE164: String,
+    val numberType: String,
+    val label: String,
+    val isDefaultCli: Boolean,
+)
+
+data class RoutePreview(
+    val routeDecision: String,
+    val costPerMinInr: Double,
+    val fallbackNumber: String = "",
+    val ipOnline: Boolean? = null,
+)
+
+data class SipIceServer(
+    val urls: String,
+    val username: String? = null,
+    val credential: String? = null,
+)
+
+data class SipCredentials(
+    val sipUsername: String,
+    val sipPassword: String,
+    val sipDomain: String,
+    val sipUri: String,
+    val wssUrl: String,
+    val iceServers: List<SipIceServer>,
+)
+
+enum class CallPhase {
+    IDLE,
+    OUTGOING,
+    INCOMING,
+    ESTABLISHED,
+}
+
+data class CallStatsSnapshot(
+    val iceState: String = "none",
+    val codec: String = "-",
+    val rttMs: Double? = null,
+    val packetsSent: Long = 0,
+    val packetsReceived: Long = 0,
+    val bytesSent: Long = 0,
+    val bytesReceived: Long = 0,
+    val packetLossPct: Double = 0.0,
+)
+
+data class PhoneUiState(
+    val serverHost: String = "192.168.1.38",
+    val isLoggedIn: Boolean = false,
+    val subscriber: SubscriberInfo? = null,
+    val numbers: List<VirtualNumberItem> = emptyList(),
+    val activeCli: String = "",
+    val regStatus: String = "DISCONNECTED",
+    val callPhase: CallPhase = CallPhase.IDLE,
+    val remoteParty: String = "",
+    val isMuted: Boolean = false,
+    val isSpeaker: Boolean = false,
+    val lastEvent: String = "Idle",
+    val stats: CallStatsSnapshot = CallStatsSnapshot(),
+    val durationSec: Int = 0,
+)
