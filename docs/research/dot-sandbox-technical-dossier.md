@@ -2,9 +2,9 @@
 
 - **Date:** 2026-12-26
 - **Regulatory Framework:** **Telecommunications (Regulatory Sandbox) Rules, 2026** *(notified by DoT on October 21, 2026 under Section 56 read with Section 27 of the Telecommunications Act, 2023)*
-- **Track:** Regulatory Submission Dossier | Experimental Isolated Network Lab Evidence | Compliance Architecture
+- **Track:** Regulatory Submission Dossier | Experimental Isolated Network Lab Evidence | Pre-Sandbox Hardened Candidate
 - **Applicant Category (Target):** Eligible Indian startup / company / Indian national / DST-recognized R&D institution *(portal application fee: ₹10,000; initial validity: up to 24 months, extendable up to 12 months per review)*
-- **Repository Baseline:** `Call_Helper` (`v0.4.5-hardened-lab` → `v0.10.0-android-apk`)
+- **Repository Baseline:** `Call_Helper` (`v0.4.5-hardened-lab` → `v0.15.0-fcm-deep-doze` → **`v1.0.0-sandbox-candidate`**)
 
 ---
 
@@ -14,140 +14,156 @@
 Across India, millions of Wi-Fi-only devices (secondary/retired smartphones, tablets, campus laptops, smart kiosks, and households in indoor cellular dead zones) cannot place or receive standard voice calls without an active paid SIM card. Simultaneously, pure OTT calling apps strand users in walled gardens—requiring both parties to install the same app and register via SMS OTP (impossible on SIM-less devices).
 
 ### 1.2 Proposed Innovation
-**Call_Helper** demonstrates a **3-tier, SIM-less, Wi-Fi-first hybrid calling architecture** built entirely on open-source standards (SIP, Private ENUM, WebRTC DTLS-SRTP/Opus, TURN, Android `core-telecom`):
+**Call_Helper** demonstrates a **3-tier, SIM-less, Wi-Fi-first hybrid calling architecture** built entirely on open-source standards (SIP, Private ENUM, WebRTC DTLS-SRTP/Opus, TURN, Android `core-telecom`, and free-tier Firebase Spark FCM HTTP v1):
 1. **Tier 1 (Zero-Internet Offline LAN):** Direct peer-to-peer encrypted voice over local Wi-Fi routers when WAN internet is down (disaster resilience, rural intranets, campuses).
 2. **Tier 2 (Free IP / Private ENUM / 1-Tap Guest Links):** Zero-carrier-cost calling across registered SIM-less accounts, peered VoIP domains, and logged-out recipients via single-use browser links (`/c/<token>`).
 3. **Tier 3 (Licensed Partner Wi-Fi-to-SIM Breakout + Seamless Auto-Failover):** Controlled fallback through an authorized **TSP / UL-VNO** interconnect strictly when IP endpoints are unreachable—never via grey-route termination or unauthorized SIM boxes.
 
 ### 1.3 Strict Anti-Toll-Bypass & Anti-SIM-Box Commitment
-- All local lab testing runs with **`TRUNK_MODE=mock`** against an isolated container (`asterisk-mock-carrier`, numbers `+919999000001`–`+919999000005`). Zero unauthorized PSTN calls are placed.
-- In any sandbox field trial, **every Tier 3 PSTN/mobile call** must egress exclusively through an authorized Indian licensed **UL-VNO / Access Service Provider** with verifiable E.164 Caller Line Identification (`P-Asserted-Identity`), mandatory subscriber eKYC, and strict allowlist/budget guardrails (`PSTN_ALLOWLIST_CSV`, `L(180000)` cutoff, `PSTN_DAILY_BUDGET_MINUTES`).
+- Repository default is **`TRUNK_MODE=mock`** against an isolated container (`asterisk-mock-carrier`, numbers `+919999000001`–`+919999000005`). Zero unauthorized PSTN calls are placed.
+- In any sandbox field trial, **every Tier 3 PSTN/mobile call** must egress exclusively through an authorized Indian licensed **UL-VNO / Access Service Provider** with verifiable E.164 Caller Line Identification (`P-Asserted-Identity`), mandatory subscriber eKYC, and dual-layer allowlist/budget guardrails (`control-api` HTTP `403` + Asterisk dialplan `sub-check-pstn-allowlist`, `L(max_call_seconds * 1000)` cutoff, `rtp_timeout=30`, and `PSTN_DAILY_BUDGET_MINUTES`).
 
 ---
 
-## 2. Three-Tier + Automatic Failover System Architecture
+## 2. Hardened Three-Tier + Push Wake-Up System Architecture
 
 ```mermaid
 flowchart TD
-    subgraph Devices["SIM-less Endpoints (Zero SMS OTP / Ed25519 + Keystore)"]
+    subgraph Devices["SIM-less Endpoints (Zero SMS OTP / Ed25519 + AndroidKeyStore)"]
         AND["Native Android APK (Kotlin + Compose + Core-Telecom)"]
         WEB["WebRTC Browser Dialer (Next.js + SIP.js)"]
         GUEST["Logged-Out Guest Browser (/c/token, 1-Tap)"]
     end
 
-    AND --> MODE{"Connectivity & Target Check"}
+    subgraph Edge["Network & Signaling Edge (Hardened)"]
+        PROXY["Next.js Allowlist Proxy (/api/v1/push/incoming-call = 404)"]
+        KAM["Kamailio 6.1 SIP Proxy + TLS/WSS + pike/htable Anti-Flood"]
+        COTURN["Coturn 4.19 STUN/TURN (SSRF denied-peer-ip + Quotas)"]
+    end
+
+    subgraph Core["B2BUA Core & 3-Tier Control Plane"]
+        AST["Asterisk 22 B2BUA (direct_media=no, Opus FEC, JB Adaptive, rtp_timeout=30)"]
+        API["control-api FastAPI (Tier 1 Public RL | Tier 2 User JWT | Tier 3 X-Internal-Token)"]
+        DB["PostgreSQL 16 (MD5 ps_auths, Subscribers, DID Pool, ENUM, Push Tokens, CDRs)"]
+    end
+
+    subgraph External["Optional Free Push & Pluggable Carrier"]
+        FCM["Firebase Spark FCM HTTP v1 (Data-Only HIGH, TTL 25s)"]
+        T3["Tier 3: real-pstn-trunk (Lab: mock / Sandbox: Licensed UL-VNO)"]
+    end
+
+    AND --> MODE{"Connectivity Check"}
     WEB --> MODE
+    GUEST --> PROXY
     GUEST --> KAM
 
-    MODE -->|"No WAN (Same Wi-Fi Router)"| T1["Tier 1: Offline LAN P2P (offline-lan/lan_peer.py)"]
-    T1 --> T1M["UDP Multicast + Direct Host-Only DTLS-SRTP Opus (INR 0.00/min)"]
+    MODE -->|"No WAN (Same Wi-Fi)"| T1["Tier 1: Offline LAN P2P (aiortc / Browser DTLS-SRTP Opus, INR 0.00/min)"]
+    MODE -->|"Online (Wi-Fi / Tailscale WireGuard)"| PROXY
+    MODE -->|"SIP / WSS / RTP"| KAM
+    MODE -->|"Symmetric NAT Relay"| COTURN
 
-    MODE -->|"Online (Wi-Fi / Tailscale WireGuard)"| KAM["Kamailio 6.1 SIP Proxy + TLS/WSS Gateway"]
-    KAM --> AST["Asterisk 22 B2BUA Core (direct_media=no, Opus FEC, JB Adaptive)"]
-    AST --> API["control-api FastAPI (/api/v1/route/resolve + ARI)"]
-    API --> DB["PostgreSQL 16 (Subscribers, DID Pool, ENUM, PJSIP Realtime, CDRs)"]
+    PROXY -->|"Tier 1 & Tier 2 Routes Only"| API
+    KAM -->|"Flood-Checked SIP"| AST
+    AST -->|"X-Internal-Token (CURLOPT httpheader)"| API
+    API -->|"MD5 HA1 auth_type=md5 (0 Plaintext)"| DB
 
-    API -->|"ENUM Match (local / peered_voip)"| T2["Tier 2: ROUTE_FREE_IP (INR 0.00/min)"]
-    API -->|"Single-Use Guest Token (from-guest lock)"| TG["Tier 2: ROUTE_GUEST_WEB_IP (INR 0.00/min)"]
-    API -->|"IP Offline / 6s No Answer + Fallback Set"| FO["Auto-Failover (10 ms): ROUTE_FAILOVER_CARRIER"]
-    API -->|"Non-App E.164 + Guardrails Check"| GR{"Allowlist & Daily Budget Gate"}
+    API -->|"PUSH_PROVIDER=fcm (Deep-Doze Wake)"| FCM
+    FCM -->|"onMessageReceived -> WSS REGISTER"| AND
 
-    T2 --> COTURN["Coturn 4.19 STUN/TURN Relay (Strict symmetric NAT fallback)"]
-    TG --> AST
-    FO --> T3["Tier 3: Pluggable Outbound Trunk (Lab: mock / Sandbox: Licensed UL-VNO)"]
-    GR -->|"Pass (TRUNK_MODE=real_sip)"| T3
-    GR -->|"Denied (HTTP 403 / Hangup 21)"| BLK["ROUTE_BLOCKED_PSTN Audit CDR"]
+    AST -->|"ROUTE_FREE_IP / ROUTE_GUEST_WEB_IP"| T2["Tier 2: Free IP / Peered VoIP (INR 0.00/min)"]
+    AST -->|"IP Offline / 6s Timeout (sub-check-pstn-allowlist)"| T3
+    AST -->|"Non-App E.164 -> Allowlist + L() + Budget Gate"| T3
+    T3 -.->|"Denied (HTTP 403 / Hangup 21)"| BLK["ROUTE_BLOCKED_PSTN Audit CDR"]
 
     T2 --> CDR["PostgreSQL: call_detail_records (>= 1-Year Retention) + LI Anchor"]
-    TG --> CDR
-    FO --> CDR
     T3 --> CDR
     BLK --> CDR
 ```
 
-### Architectural Highlights for Sandbox Review
-- **Central B2BUA Anchor (`direct_media=no`):** Every Tier 2/3 call traverses Asterisk 22, enabling lawful interception mediation (via licensed partner), exact `billsec` CDR accounting, and future mid-call IP-to-cellular bridge continuity (`docs/research/mid-call-continuity-spec.md`).
-- **RFC 7118 + RFC 8445 + RFC 8656 Traversal:** Native `mkcert` CA trust in local lab and Coturn TURN relay (`all` vs. `relay` tested live) ensure strict symmetric NAT networks still carry DTLS-SRTP Opus audio.
-- **Zero-Trust Ephemeral Guest Isolation:** `/c/<token>` guest endpoints execute inside Asterisk's isolated `[from-guest]` context and are database-locked strictly to the link creator (`ROUTE_GUEST_DENIED` on any PSTN/carrier dial attempt).
+### Security Trust-Tier Architecture (`control-api`)
+- **Tier 1 — Public (Rate-Limited):** `/health`, `/api/v1/auth/login` (5 fails per `(account, IP)` **+** 30 fails/60s pure-IP burst ceiling), `/api/v1/auth/register`, `/api/v1/auth/ed25519/{challenge,verify}`, `GET /api/v1/guest-links/{token}`, `POST /api/v1/guest-links/{token}/accept`.
+- **Tier 2 — User JWT (Row-Scoped):** `/api/v1/cdrs*` (caller/callee scoped against cross-user IDOR), `/api/v1/numbers/*`, `/api/v1/devices/push-token*` (owner-locked), `POST /api/v1/guest-links`, `GET /api/v1/trunk/status`, `GET /api/v1/enum` (caller + `peered_voip` only).
+- **Tier 3 — Internal Only (`X-Internal-Token` via `hmac.compare_digest`):** `/api/v1/route/resolve`, `/api/v1/cdrs/{failover,complete}`, `/api/v1/enum` POST, `/api/v1/numbers/pool/reclaim`, `/api/v1/guest-links/{cleanup,{token}/complete}`, `/api/v1/push/incoming-call`. All blocked (`404`) at the Next.js proxy.
 
 ---
 
-## 3. Preliminary Offline / Isolated-Network Lab Testing Evidence (Phases 0–10)
+## 3. Preliminary Offline / Isolated-Network Lab Testing Evidence (Phases 0–16)
 
-Under the **Telecommunications (Regulatory Sandbox) Rules, 2026**, applicants must submit preliminary laboratory / experimental isolated network trial results. All tests below ran on a local ₹0 `linux/arm64` stack (macOS Apple Silicon + OrbStack) paired with a physical SIM-less **POCO F4 5G (`22021211RI`, Android 14, `gsm.sim.state=ABSENT,ABSENT`)**.
+All tests ran on a local ₹0 `linux/arm64` stack (macOS Apple Silicon + OrbStack) paired with a physical SIM-less **POCO F4 5G (`22021211RI`, Android 14, `gsm.sim.state=ABSENT,ABSENT`)**.
 
 | Phase | Git Tag | Milestone / Verification Scope | Key Measured Lab Evidence |
 | --- | --- | --- | --- |
-| **Phase 0–4.5** | `v0.4.5-hardened-lab` | 7-container ARM64 telephony core, PostgreSQL PJSIP Realtime (`1004+` zero-restart), `peer-voip` echo, Ed25519 UI | Opus **24.54 / 24.66 kbps** payload (`595.3 KB/min` wire, **1.97×** lighter than G.711); ICE restart **`992 ms`**; `billsec` fix CDR **`#53`** (`ANSWERED`, `billsec=4`, `₹0.0000`) |
-| **Phase 5A** | `v0.5.0-offline-lan` | Tier 1 zero-internet Offline LAN (`aiortc` + self-contained HTTPS UI) | CLI discovery **`51.1 ms`**, ICE/DTLS **`56.9 ms`**, `176/176` pkts (`0%` loss, `peakRms=1688.12`); Browser↔Browser **`0 ms` RTT**, `0` external requests, `0` console errors |
-| **Phase 5B / 5B.1** | `v0.5.0-android-verified` | Real SIM-less Android hardware validation, Opus FEC (`useinbandfec=1`), `JITTERBUFFER(adaptive)=200,1000,40`, `tos_audio=ef` | Clean run CDRs **`#65–#68`**: **`0%` loss** across all 4 tests (`8–15 ms` RTT); Wi-Fi drop recovery **`10,236 ms`** across DHCP IP change (`192.168.1.42 → 192.168.1.37`, `iceRestarts=1`); direct Android↔Mac LAN P2P UI **`641 ms` connect**, `158/158` pkts (`0` lost on `aiortc`); `0` stuck `ROUTED` rows |
-| **Phase 6** | `v0.6.0-auto-failover` | Seamless automatic IP-to-SIM failover (`004_phase6_failover.sql`, ARI reachability, 6 s ring timeout) | Scenario A (`#76`): `ROUTE_FREE_IP`, `₹0.0000`; Scenario B (`#77`): receiver Wi-Fi off → **auto-switched in `failover_ms=10 ms`** (`IP_OFFLINE_UNAVAILABLE`, `ROUTE_FAILOVER_CARRIER`, `ANSWERED`, `billsec=5`, `₹0.0292`, zero caller hangup); Scenario C (`#78`): direct `ROUTE_MOCK_CARRIER` |
-| **Phase 7** | `v0.7.0-guest-links` | Zero-install 1-tap WebRTC guest call links (`/c/<token>`) + toll-fraud lock + auto-cleanup | Logged-out Android loaded `/c/<token>` in **`888 ms`**; 1-tap → `ESTABLISHED` in **`8,369 ms`**; CDR **`#85`**: `ROUTE_GUEST_WEB_IP`, `ANSWERED`, `billsec=6`, `₹0.0000`; post-hangup **`HTTP 410 Gone`**, `ps_endpoints=0 / ps_auths=0 / ps_aors=0` |
-| **Phase 8** | `v0.8.0-internet-turn` | Dual-network `NETWORK_MODE=lan\|tailscale` profile + forced Coturn TURN relay (`iceTransportPolicy="relay"`) | Setup **`6,549 ms`**, active `relay ↔ host` on both devices; Mac `rtt=1 ms / loss=0%`, Android `rtt=39 ms / jitter=19 ms / loss=0%`; Coturn verified **`32` log lines** (`ALLOCATE`, `CHANNEL_BIND`, Mac `rp=322 / 28,445 B`, Android `rp=297 / 29,705 B`); `kamailio -c` ok |
-| **Phase 9** | `v0.9.0-pluggable-pstn` | Pluggable `TRUNK_MODE=mock\|real_sip` connector + allowlist, daily budget circuit breaker & `L()` cutoff | `verify_pstn_trunk.py` PASS (`CA_BUNDLE=OK`); **`13/13` pytest PASS** (non-allowlisted `403`, budget breaker `403`, allowlisted `ROUTE_REAL_PSTN`); full 7-step `webrtc-call-test.mjs` PASS (`0` console errors) |
-| **Phase 10** | `v0.10.0-android-apk` | Runnable native Kotlin + Jetpack Compose APK (`com.callhelper.wifiphone`, Core-Telecom `1.1.0`, WebRTC `150.7871.10`) | Built in **`10 s`** (`62 MB`); direct Wi-Fi reg (**zero `adb reverse`**, `38.283 ms` RTT); locked (`Dozing`) → woke in **`579 ms`** *(prior `155 ms`)*; `dumpsys telecom`: `state=RINGING, voip=true, isCoreTelecomAccount=true`; **`WIFI_MODE_FULL_LOW_LATENCY`** cut uplink loss to **`1.43%`** (`21.0 ms` RTT); CDR **`#138`** (`ANSWERED`, `billsec=6`, `₹0.0000`) |
-
-> **Radio Power-Save Finding (Lab Transparency):** During Phase 5B/6/7 browser Chrome tests on 2.4 GHz Wi-Fi (`RITIK111-2.4G`), Android's DTIM power-save (`mSuspendOptimizationsEnabled=true`) caused intermittent `~21–22%` uplink burst loss (with `0%` on downlink and `0` host/Docker UDP buffer errors). In Phase 10, acquiring `WifiManager.WIFI_MODE_FULL_LOW_LATENCY` inside the native Android APK reduced uplink loss to **`1.43%`**.
+| **Phases 0–4.5** | `v0.4.5-hardened-lab` | 7-container ARM64 core, PJSIP Realtime (`1004+`), `peer-voip` echo, Ed25519 UI | Opus **24.54 / 24.66 kbps** (`595.3 KB/min` wire, **1.97×** lighter than G.711); ICE restart **`992 ms`**; CDR `#53` (`ANSWERED`, `billsec=4`, `₹0.0000`) |
+| **Phase 5A** | `v0.5.0-offline-lan` | Tier 1 zero-internet Offline LAN (`aiortc` + offline HTTPS UI) | Discovery **`51.0 ms`**, ICE/DTLS **`62.0 ms`**, `176/176` pkts (`0` lost, `peakRms=1688.12`); Browser↔Browser **`0 ms` RTT**, `0` external requests |
+| **Phase 5B / 5B.1** | `v0.5.0-android-verified` | Real SIM-less Android hardware, Opus FEC, adaptive JB, `tos_audio=ef` | CDRs `#65–#68`: **`0%` loss** (`8–15 ms` RTT); Wi-Fi drop recovery **`10,236 ms`** across DHCP IP change; direct LAN P2P **`641 ms`** connect |
+| **Phase 6** | `v0.6.0-auto-failover` | Automatic IP-to-SIM failover (`004_phase6_failover.sql`, ARI reachability) | Phase 16 re-run: Scenario A (`#200`, `ROUTE_FREE_IP`, `₹0.0000`); Scenario B (`#201`, **`failover_ms=13 ms`**, `ROUTE_FAILOVER_CARRIER`, `₹0.0292`, `0%` loss); Scenario C (`#202`, `ROUTE_MOCK_CARRIER`) |
+| **Phase 7** | `v0.7.0-guest-links` | Zero-install 1-tap guest links (`/c/<token>`) + toll-fraud lock + auto-cleanup | Phase 16 re-run: `/c/<token>` load **`1,148 ms`**, 1-tap→connected **`8,823 ms`**, CDR `#203` (`ROUTE_GUEST_WEB_IP`, `6s`, `₹0.0000`), post-hangup **`HTTP 410 Gone`**, `0` stale `ps_*` rows |
+| **Phase 8** | `v0.8.0-internet-turn` | `NETWORK_MODE=lan\|tailscale` + forced Coturn TURN relay | Phase 16 re-run: setup **`10,113 ms`**, `relay ↔ host` on both devices, **`0%` loss**, **`82` Coturn relay log lines** |
+| **Phase 9** | `v0.9.0-pluggable-pstn` | Pluggable `TRUNK_MODE=mock\|real_sip` + guardrails | Allowlist `403`, daily budget breaker `403`, `L()` hard cutoff, `verify_pstn_trunk.py` PASS (`CA_BUNDLE=OK`) |
+| **Phase 10** | `v0.10.0-android-apk` | Native Kotlin + Compose APK (`core-telecom`, WebRTC `150.7871.10`) | Locked (`Dozing`) → woke in **`579 ms`** *(prior `155 ms`)*; `WIFI_MODE_FULL_LOW_LATENCY` cut uplink loss to **`1.43%`** (`21.0 ms` RTT); CDR `#138` (`₹0.0000`) |
+| **Phase 12 / 12.1** | `v0.12.0-security-hardened` | Full audit remediation: 3 trust tiers, IDOR fix, Coturn SSRF, real Conscrypt Ed25519 + Keystore AES-256-GCM, ESLint clean | Zero duplicate routes; `401` unauth / `403` cross-user CDR IDOR / `429` rate limit; `rtp_timeout=30`; `exported="false"`, `cleartextTrafficPermitted="false"`; `INTERNAL_API_TOKEN` silenced from Asterisk logs |
+| **Phase 13** | `v0.13.0-cross-wifi-tailscale` | Unplugged cross-Wi-Fi validation (`10.212.7.35` ↔ `192.168.1.38` via Tailscale, zero USB / `adb reverse`) | Coturn 4.19 CGNAT precedence proven (`ALLOW 0x0108` for exact `EXTERNAL_MEDIA_IP`, `DENY 403` for `100.64.0.99`, `172.28.0.10`, `169.254.169.254`); Call A `#174–#176` (`0%` loss on Asterisk); Call B forced `relay` `#177` (`13s`, `₹0.0000`, `48` Coturn lines, `0` `403`s) |
+| **Phase 14** | `v0.14.0-real-sim-validated` | ₹0 local `TRUNK_MODE=real_sip` loopback validation (masked target `+91XXXXXX0001` / `+91XXXXXX0002`, zero external signup) | Non-allowlisted `+91XXXXXX8877` / `+91XXXXXX0003` blocked (`403` / `#185–#186`); direct `ROUTE_REAL_PSTN` `#187` (`0%` loss, `6s`, `₹0.0350`); failover `#188` (`failover_ms=15 ms`, `real_pstn=true`, `6s`, `₹0.0350`, `daily_used_seconds=12`); live `L(15000)` cutoff `#189` auto-terminated at **`15,018 ms`** (`0 active channels`); `0` leaked tokens |
+| **Phase 15** | `v0.15.0-fcm-deep-doze` | Free Firebase Spark (`$0/mo`, `call-helper-lab`) FCM HTTP v1 data-only Deep-Doze wake-up | `deep=IDLE`, `mWakefulness=Dozing`, `CallForegroundService` stopped → `DIAL_CLICK`→FCM **`4,831 ms`**, FCM→`SIP REGISTER` **`767 ms`**, FCM→`INVITE` **`1,298 ms`**, Opus **`0%` loss** (`10 ms` Android RTT), CDR `#192` (`ROUTE_FREE_IP`, `6s`, `₹0.0000`), **`0` FCM/internal token leaks** |
+| **Phase 16** | `v1.0.0-sandbox-candidate` | Pure-IP burst RL, MD5 `ps_auths` (`009`), Kamailio `pike`+`htable` anti-flood, CVE audit & full regression | **`30/30` control-api pytest PASS** (`31st` spray login → `429`); **`0` plaintext passwords in `ps_auths`** (`auth_type=md5`, `32`-char HA1); Kamailio flood probe: `SENT=120 REPLIES_200=76 DROPPED=44` (`PIKE_FLOOD_DETECTED`, 120s ban); `npm audit --omit=dev`: **`0` vulnerabilities**; `eslint`/`tsc` PASS; `verify_phase1_sip.py`, `webrtc-call-test.mjs` (7/7), Phases 6/7/8, `offline-lan`, `economics_model` (`6/6`), Android `lintDebug assembleDebug` ALL PASS |
 
 ---
 
 ## 4. Specific Time-Bound Regulatory Exemptions Requested (Case-by-Case)
 
-Pursuant to the **Telecommunications (Regulatory Sandbox) Rules, 2026**, exemptions are **not** blanket relaxations. Any sandbox application based on Call_Helper should request **narrow, time-bound, partner-supervised exemptions** strictly for the trial cohort (e.g., 100–5,000 consenting test users for 12–24 months):
+Pursuant to the **Telecommunications (Regulatory Sandbox) Rules, 2026**, any sandbox filing requests **narrow, time-bound, partner-supervised exemptions** strictly for the trial cohort (e.g., 100–5,000 consenting users for 12–24 months):
 
 | # | Exemption Requested | Scope & Technical Safeguard | Exit / Graduation Condition |
 | --- | --- | --- | --- |
-| **1** | **Controlled Dynamic Virtual DID Pooling (10:1–25:1)** | Allow a licensed NSO/UL-VNO partner to dynamically allocate/reclaim inactive virtual DIDs for closed-group sandbox users (`reclaim_idle_numbers()`), rather than permanent 1:1 static assignment. | Every DID lease/release timestamp is immutably logged with bound subscriber eKYC ID for full LEA traceability; reverts to static DIDs if directed by DoT. |
-| **2** | **KYC-Decoupled Device Identity (No SMS OTP)** | Allow SIM-less devices to authenticate app sessions via **Ed25519 hardware-backed keys / passkeys** instead of SMS OTP—while **strictly requiring** DigiLocker / Aadhaar eKYC verification (via the licensed partner) before enabling any Tier 3 PSTN outbound permission. | Zero anonymous Tier 3 PSTN calls; Tier 1/2 closed-group lab testing remains strictly non-PSTN. |
+| **1** | **Controlled Dynamic Virtual DID Pooling (10:1–25:1)** | Allow a licensed NSO/UL-VNO partner to dynamically allocate/reclaim inactive virtual DIDs for closed-group sandbox users (`reclaim_idle_numbers()`). | Every DID lease/release timestamp is immutably logged with bound subscriber eKYC ID for full LEA traceability; reverts to static DIDs if directed by DoT. |
+| **2** | **KYC-Decoupled Device Identity (No SMS OTP)** | Allow SIM-less devices to authenticate app sessions via **Ed25519 hardware-backed keys / passkeys** instead of SMS OTP—while **strictly requiring** DigiLocker / Aadhaar eKYC verification (via the licensed partner) before enabling any Tier 3 PSTN outbound permission. | Zero anonymous Tier 3 PSTN calls; Tier 1/2 closed-group testing remains strictly non-PSTN. |
 | **3** | **Automatic IP-to-SIM Failover & B2BUA Mid-Call Continuity Pilot** | Permit controlled pre-answer failover (`ROUTE_FAILOVER_CARRIER`) and experimental B2BUA bridge handoff (`mid-call-continuity-spec.md`) between a user's Wi-Fi IP leg and their verified domestic SIM number through a single licensed partner interconnect. | No cross-operator grey-routing or unauthorized foreign VoIP termination; full split-CDR logging (`ip_billsec` vs. `carrier_billsec`). |
 
 ---
 
-## 5. Mandatory Safety, Emergency Calling (112), Lawful Interception & Data Governance
+## 5. Mandatory Safety, Emergency Calling (`112`), Lawful Interception & Data Governance
 
-### 5.1 Emergency Calling (`112`) Disclosure & Handling
-- **Explicit User Disclosure:** Every onboarding screen, web dialer banner, and native APK notice must clearly state: *"SIM-less Wi-Fi calling is not a substitute for cellular emergency calling. Dialing **112** requires either an active cellular SIM/network or a licensed Access Service Provider's PSAP location-routed emergency interconnect."*
-- **Device-Level Handoff:** On handsets with a physical/eSIM radio present (even without an active calling plan), `112` / `100` / `101` / `108` must immediately divert to the OS native emergency cellular dialer (`Intent.ACTION_CALL_PRIVILEGED` / system emergency path) and never enter the VoIP queue.
-- **No Unverified PSTN Routing:** In `TRUNK_MODE=real_sip`, emergency numbers must never be blocked or dropped silently by `PSTN_ALLOWLIST_CSV` during a real deployment; production sandbox trials with a licensed NSO must route `112` through the NSO's compliant ERSS/PSAP gateway.
-
-### 5.2 Lawful Interception (LI) & Immutable CDR Auditability
-- **LI Mediation Readiness:** Because Asterisk 22 anchors signaling and media centrally (`direct_media=no`), lawful interception mirroring (Call Content + Call Related Information) can be integrated cleanly at the **licensed NSO/UL-VNO Point of Interconnect (PoI)** using standard ETSI TS 102 232 / DoT LIM interfaces.
-- **Complete CDR Schema (`call_detail_records`):** Logs `call_id`, `caller_account`, `caller_cli`, `callee_raw`, `callee_normalized`, `attempted_route`, `final_route`, `failover_reason`, `failover_ms`, `sip_target`, `disposition`, `duration_sec`, `billsec`, `cost_per_min_inr`, `estimated_cost_inr`, `started_at`, `ended_at`, and JSONB `metadata` (including `ROUTE_BLOCKED_PSTN` security events).
-- **Retention & Post-Sandbox Deletion (2026 Rules):** Testing logs and CDRs are structured for **≥ 1 year post-sandbox retention** (DoT Regulatory Sandbox Rules, 2026 mandate) in append-only/backed-up PostgreSQL storage, followed by **certified cryptographic deletion** of sensitive personal data upon expiry.
-
-### 5.3 Anti-Abuse, Cyber Security & User Consent
-- **Guest Link Hardening:** 128-bit random URL-safe tokens, 10-min TTL, single-use (`HTTP 410 Gone`), sliding-window rate limit (`HTTP 429`), isolated `[from-guest]` context locked solely to `creator_account`, and automatic purge from `ps_endpoints`/`ps_auths`/`ps_aors`.
-- **Cost & Abuse Circuit Breakers:** `PSTN_ALLOWLIST_CSV` (`HTTP 403` + `ROUTE_BLOCKED_PSTN`), hard `L(180000)` 3-minute per-call cutoff, and daily PostgreSQL `billsec` budget limit (`PSTN_DAILY_BUDGET_MINUTES`).
-- **Explicit Consent & DPDP Act 2023 Alignment:** Written/digital opt-in consent from every sandbox participant disclosing data processed, call metadata retention period, recording status (none by default), and revocation/exit procedure.
+- **Emergency Calling (`112`) Disclosure & Device Handoff:** Every onboarding/dialer screen discloses that SIM-less Wi-Fi calling is **not** a replacement for cellular emergency calling. On handsets with a cellular radio, `112`/`100`/`101`/`108` must immediately divert to the OS native emergency dialer. Production sandbox trials must route `112` via a licensed NSO's PSAP/ERSS gateway.
+- **Lawful Interception (LI) & Immutable CDRs:** Asterisk 22 anchors all Tier 2/3 signaling and media (`direct_media=no`), supporting ETSI TS 102 232 / DoT LIM mirroring at the licensed partner PoI. `call_detail_records` logs route attempts, failovers, `billsec`, `estimated_cost_inr`, and `ROUTE_BLOCKED_PSTN` security events for **≥ 1-year post-sandbox retention** followed by certified deletion.
+- **Cybersecurity & Anti-Abuse:**
+  - `ps_auths` stores **only RFC 3261 MD5 HA1 hashes** (`password = NULL`), with HMAC-SHA256 derived secrets for dynamic/guest users.
+  - Kamailio `pike` + `htable` enforces automatic 120s bans on external SIP signaling floods (`60 req / 2 s`) while exempting internal B2BUA/trunk peers.
+  - Coturn 4.19 enforces `denied-peer-ip` SSRF blocking (loopback, `169.254.0.0/16`, internal Docker & CGNAT ranges), allowing only `asterisk-core` / exact `EXTERNAL_MEDIA_IP`.
+  - Dual-layer PSTN allowlist (`control-api` HTTP `403` + Asterisk `sub-check-pstn-allowlist`), `L()` per-call cutoff, `rtp_timeout=30`, and daily budget breaker.
+  - Guest links use 128-bit tokens, 10-min TTL, single-use `HTTP 410 Gone`, `[from-guest]` isolation, and auto-purge.
 
 ---
 
 ## 6. Unit-Economics Viability Summary (10,000 SIM-less MAU)
 
-Full reproducible model & tests live in [`docs/research/economics_model.py`](economics_model.py) and [`docs/research/test_economics_model.py`](test_economics_model.py) (`6/6` pytest passing), with exported tables in [`docs/research/unit-economics-report.md`](unit-economics-report.md):
-
-- **Opus Efficiency:** `595.3 KB/min` bidirectional wire volume (`49.2%` bandwidth savings vs. G.711 PCMU). At 85% IP offload, 2.17M Tier 2 min/mo consumes `1,476.6 GiB/mo` = **`₹5,906.58/mo`** (`₹0.59/MAU/mo`) self-hosted at `₹4.00/GiB`.
-- **Dynamic DID Pooling (25:1 vs. 1:1):** Drops virtual DID cost per 10,000 MAU from **`₹2,50,000/mo`** (`₹25.00/MAU`) to **`₹10,000/mo`** (`₹1.00/MAU`) — a **`₹2,40,000/mo` (96%) saving**.
-- **2026–2027 Regulatory Tailwind:** Under TRAI's November 30, 2026 amendment cutting domestic NLD carriage ceilings from `₹0.35/min` to **`₹0.06/min`** (effective January 1, 2027) alongside Bill-and-Keep (`₹0.00` MTC), a **UL-VNO partner (`₹0.09/min` all-in)** at 85% IP offload + 25:1 pooling brings total cost down to **`₹7.14/MAU/mo`** — **2.8× lower** than retail SIP APIs (`₹20.19/MAU/mo`).
-- **Self-Sustaining Free Tier:** At `₹7.14/MAU/mo`, just **`4.33%` B2B conversion** (`₹199/mo` gross / `₹165/mo` net margin; **1 paying business seat subsidizes `23.1` free SIM-less users**) breaks even without ads—or **`0.69%` B2B conversion** when paired with `₹6/MAU/mo` opt-in ads.
+Reproducible model: [`docs/research/economics_model.py`](economics_model.py) (`6/6` pytest passing; report in [`docs/research/unit-economics-report.md`](unit-economics-report.md)):
+- **Opus Efficiency:** `595.3 KB/min` bidirectional wire volume (`49.2%` savings vs. G.711); Tier 2 server + TURN egress = **`₹0.59/MAU/mo`** at 85% IP offload.
+- **Dynamic DID Pooling (25:1 vs. 1:1):** **`₹1.00/MAU/mo`** vs. `₹25.00/MAU/mo` (**96% / ₹2,40,000/mo saving** per 10k MAU).
+- **2026–2027 TRAI Ceiling Impact:** At `₹0.09/min` UL-VNO partner all-in (under TRAI's `₹0.06/min` carriage ceiling eff. Jan 1, 2027 + Bill-and-Keep), cost drops to **`₹7.14/MAU/mo`** — **2.8× lower** than retail SIP APIs (`₹20.19/MAU/mo`).
+- **Break-Even Subsidy:** **`4.33%` B2B conversion** (`₹199/mo` gross / `₹165/mo` net margin; **1 B2B seat : 23.1 free MAU**) breaks even without ads — or **`0.69%` B2B** paired with `₹6/MAU/mo` opt-in ads.
 
 ---
 
-## 7. Transition Roadmap: Local Lab → DoT Sandbox → Commercial UL-VNO
+## 7. Commercial & Legal Pre-Trial Readiness Checklist (Required Before External Users)
 
-1. **Stage A (Complete — Current):** Local ₹0 isolated lab verified (`v0.4.5`–`v0.10.0`), zero PSTN breakout, full automated test evidence.
-2. **Stage B (Pre-Application Prep):** Incorporate eligible Indian entity (or partner with DST-recognized R&D institute / existing UL-VNO), execute MOU with a licensed NSO for PoI/LI/112 emergency routing, run unplugged cross-Wi-Fi Tailscale field test (`infra/scripts/setup-tailscale.sh` + `cross_wifi_diagnostics.py`).
-3. **Stage C (DoT Sandbox Portal Filing):** Submit Form + preliminary lab evidence (Section 3), architecture & exemption schedule (Sections 2 & 4), DPDP/LI/112 plan (Section 5), unit economics (Section 6), and ₹10,000 processing fee.
-4. **Stage D (Controlled Live Trial, 12–24 Months):** Onboard consenting eKYC-verified test cohort, integrate Firebase Spark FCM data-only wake-up (`FcmWakeupHook`), enable audited `TRUNK_MODE=real_sip` strictly via licensed partner PoI, and monitor CDR/QoS/compliance dashboards for DoT Governance Committee reviews.
+Before onboarding any external human user or enabling real domestic PSTN breakout:
+
+- [ ] **DoT Regulatory Sandbox Application:** Incorporate eligible Indian entity (or partner with DST-recognized R&D institute / UL-VNO), submit portal application under **Telecommunications (Regulatory Sandbox) Rules, 2026**, and pay **₹10,000** processing fee.
+- [ ] **Authorized Partner & Subscriber eKYC / CAF:** Execute MOU with a licensed **UL-VNO / Access Service Provider** for PoI, E.164 DID leasing, and mandatory DigiLocker / Aadhaar eKYC + Customer Acquisition Form (CAF) verification prior to granting any Tier 3 PSTN access.
+- [ ] **Emergency `112` Disclosure & PSAP Handoff:** Implement mandatory in-app `112` disclaimer banner, native cellular emergency dialer bypass, and partner-managed ERSS/PSAP gateway routing for any real PSTN cohort.
+- [ ] **Lawful Interception (LI) & ≥1-Year CDR Retention:** Provision DoT LIM / ETSI TS 102 232 tap interface at the partner PoI, harden PostgreSQL backups to immutable WORM storage (≥1 year post-trial retention), and define certified cryptographic erasure SOP.
+- [ ] **DPDP Act 2023 Consent & Privacy Notice:** Publish plain-language multilingual consent flow covering metadata retention, push-token handling (Firebase Spark FCM data-only), no call recording by default, and instant account/token revocation.
+- [ ] **Formal CERT-In Empanelled VAPT:** Complete independent web/API, SIP/RTP, Android APK, and cloud/VPS penetration testing (TLS pinning, production signing keystore, OAuth/JWT rotation, DDoS/TURN scaling) before public sandbox launch.
+- [ ] **Production Infrastructure Separation:** Move off local `mkcert` / Mac OrbStack to publicly trusted CA certificates, dedicated HSM/KMS secret storage (replacing `.env`), and HA Kamailio/Asterisk/Coturn clusters.
 
 ---
 
 ## 8. Primary References
 
-- **Telecommunications Act, 2023 (Sections 27 & 56)** — Government of India Gazette / DoT (`https://dot.gov.in`)
+- **Telecommunications Act, 2023 (Sections 27 & 56)** — DoT, Government of India (`https://dot.gov.in`)
 - **Telecommunications (Regulatory Sandbox) Rules, 2026** — DoT Notification (October 21, 2026) (`https://dot.gov.in`)
 - **TRAI Interconnection Usage Charges / Bill-and-Keep Regime** (`₹0.00` domestic MTC, eff. Jan 1, 2021) (`https://www.trai.gov.in`)
-- **TRAI Interconnection Reforms / NLD Carriage Charge Ceiling** (`₹0.35 → ₹0.06/min`, announced Nov 30, 2026, eff. Jan 1, 2027) (`https://pib.gov.in`)
+- **TRAI Interconnection Reforms / NLD Carriage Charge Ceiling** (`₹0.35 → ₹0.06/min`, Nov 30, 2026, eff. Jan 1, 2027) (`https://pib.gov.in`)
 - **DoT Unified License — Virtual Network Operator (UL-VNO) Guidelines** (`https://dot.gov.in`)
 - **Digital Personal Data Protection Act, 2023 (DPDP Act)** — MeitY, Government of India
 - **IETF RFC 3261** (SIP), **RFC 3327** (`Path`), **RFC 3551** (RTP/G.711), **RFC 6116** (ENUM), **RFC 7118** (SIP over WebSocket), **RFC 8445** (ICE), **RFC 8656** (TURN) (`https://datatracker.ietf.org`)

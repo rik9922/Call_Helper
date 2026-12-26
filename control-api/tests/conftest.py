@@ -10,7 +10,7 @@ import pytest
 from app.config import get_settings, reset_settings
 from app.db import close_pool, init_pool
 from app.guest_links import guest_rate_limiter
-from app.security import auth_ip_limiter, login_failure_limiter
+from app.security import auth_ip_limiter, ip_auth_burst_limiter, login_failure_limiter
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -44,10 +44,12 @@ def isolate_test_database():
 @pytest.fixture(autouse=True)
 def reset_rate_limiters():
     login_failure_limiter.reset()
+    ip_auth_burst_limiter.reset()
     auth_ip_limiter.reset()
     guest_rate_limiter.reset()
     yield
     login_failure_limiter.reset()
+    ip_auth_burst_limiter.reset()
     auth_ip_limiter.reset()
     guest_rate_limiter.reset()
 

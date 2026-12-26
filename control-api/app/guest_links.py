@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from psycopg import Connection
 
 from app.config import get_settings
+from app.security import compute_sip_md5_cred, derive_sip_password
 
 
 class SlidingWindowRateLimiter:
@@ -182,7 +183,8 @@ def create_guest_link(
     token = secrets.token_urlsafe(16)  # 128-bit URL-safe random token
     short_id = secrets.token_hex(4)
     guest_sip_user = f"guest_{short_id}"
-    guest_password = secrets.token_urlsafe(18)
+    guest_password = derive_sip_password(guest_sip_user, f"{settings.sip_domain}:{token}")
+    guest_md5_cred = compute_sip_md5_cred(guest_sip_user, settings.sip_domain, guest_password)
     clamped_ttl = max(30, min(ttl_seconds, 600))
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=clamped_ttl)
     clean_host = (host or "localhost").split(":")[0].strip() or "localhost"
@@ -198,10 +200,10 @@ def create_guest_link(
     )
     conn.execute(
         """
-        INSERT INTO ps_auths (id, auth_type, password, username, realm)
-        VALUES (%s, 'userpass', %s, %s, %s)
+        INSERT INTO ps_auths (id, auth_type, password, md5_cred, username, realm)
+        VALUES (%s, 'md5', NULL, %s, %s, %s)
         """,
-        (guest_sip_user, guest_password, guest_sip_user, settings.sip_domain),
+        (guest_sip_user, guest_md5_cred, guest_sip_user, settings.sip_domain),
     )
     conn.execute(
         """
@@ -301,10 +303,10 @@ def accept_guest_link(conn: Connection, token: str, host: str) -> dict[str, Any]
         raise HTTPException(status_code=410, detail="This one-time call link has already been used.")
 
     auth_row = conn.execute(
-        "SELECT password, realm FROM ps_auths WHERE id = %s",
+        "SELECT realm, md5_cred FROM ps_auths WHERE id = %s",
         (row["guest_sip_user"],),
     ).fetchone()
-    if auth_row is None or not auth_row["password"]:
+    if auth_row is None or not auth_row["md5_cred"]:
         conn.execute(
             "UPDATE guest_call_links SET status = 'EXPIRED', completed_at = NOW() WHERE token = %s",
             (token,),
@@ -316,10 +318,12 @@ def accept_guest_link(conn: Connection, token: str, host: str) -> dict[str, Any]
         (token,),
     )
     settings = get_settings()
+    realm = auth_row["realm"] or settings.sip_domain
+    guest_password = derive_sip_password(row["guest_sip_user"], f"{realm}:{token}")
     creds = _build_guest_sip_credentials(
         row["guest_sip_user"],
-        auth_row["password"],
-        auth_row["realm"] or settings.sip_domain,
+        guest_password,
+        realm,
         host,
     )
     return {

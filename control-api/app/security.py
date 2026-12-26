@@ -91,7 +91,24 @@ class RequestRateLimiter:
 
 
 login_failure_limiter = AuthFailureRateLimiter(max_failures=5, window_seconds=60)
+ip_auth_burst_limiter = AuthFailureRateLimiter(
+    max_failures=30,
+    window_seconds=60,
+    detail="Too many failed authentication attempts from this IP. Try again later.",
+)
 auth_ip_limiter = RequestRateLimiter(max_requests=30, window_seconds=60)
+
+
+def compute_sip_md5_cred(username: str, realm: str, password: str) -> str:
+    """Compute Asterisk PJSIP RFC 3261 HA1 digest: MD5(username:realm:password)."""
+    return hashlib.md5(f"{username}:{realm}:{password}".encode("utf-8")).hexdigest()
+
+
+def derive_sip_password(identifier: str, context: str) -> str:
+    """Deterministically derive a 24-char URL-safe SIP password via HMAC-SHA256 without storing plaintext."""
+    secret = get_settings().jwt_secret.encode("utf-8")
+    digest = hmac.new(secret, f"sip-cred:v1:{identifier}:{context}".encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")[:24]
 
 
 def hash_password(password: str) -> str:

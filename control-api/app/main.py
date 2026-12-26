@@ -43,9 +43,12 @@ from app.router_logic import (
 )
 from app.security import (
     auth_ip_limiter,
+    compute_sip_md5_cred,
     create_access_token,
+    derive_sip_password,
     get_current_subscriber,
     hash_password,
+    ip_auth_burst_limiter,
     login_failure_limiter,
     normalize_ed25519_public_key,
     require_internal_token,
@@ -73,16 +76,19 @@ def _provision_pjsip_realtime(
         """,
         (account_code,),
     )
+    md5_cred = compute_sip_md5_cred(account_code, sip_domain, sip_password)
     conn.execute(
         """
-        INSERT INTO ps_auths (id, auth_type, password, username, realm)
-        VALUES (%s, 'userpass', %s, %s, %s)
+        INSERT INTO ps_auths (id, auth_type, password, md5_cred, username, realm)
+        VALUES (%s, 'md5', NULL, %s, %s, %s)
         ON CONFLICT (id) DO UPDATE
-            SET password = EXCLUDED.password,
+            SET auth_type = 'md5',
+                password = NULL,
+                md5_cred = EXCLUDED.md5_cred,
                 username = EXCLUDED.username,
                 realm = EXCLUDED.realm
         """,
-        (account_code, sip_password, account_code, sip_domain),
+        (account_code, md5_cred, account_code, sip_domain),
     )
     conn.execute(
         """
@@ -395,8 +401,8 @@ def register(payload: RegisterRequest, request: Request, conn: Connection = Depe
                 settings.sip_domain,
                 "Internal Account",
             )
-            # Provision dynamic Asterisk PJSIP Realtime endpoint (no restart required)
-            sip_secret = payload.password if payload.password else secrets.token_urlsafe(18)
+            # Provision dynamic Asterisk PJSIP Realtime endpoint (MD5 hashed, zero plaintext password in DB)
+            sip_secret = derive_sip_password(sub["sip_username"], settings.sip_domain)
             _provision_pjsip_realtime(
                 conn,
                 sub["sip_username"],
@@ -419,12 +425,15 @@ def register(payload: RegisterRequest, request: Request, conn: Connection = Depe
 @app.post("/api/v1/auth/login")
 def login(payload: LoginRequest, request: Request, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
     ip = _client_ip(request)
+    burst_key = f"burst:{ip}"
     acct_key = f"login_acct:{ip}:{payload.identifier.strip().lower()}"
+    ip_auth_burst_limiter.check(burst_key)
     login_failure_limiter.check(acct_key)
 
     sub = _find_subscriber_by_identifier(conn, payload.identifier)
     if sub is None or not verify_password(payload.password, sub["password_hash"]):
         login_failure_limiter.record_failure(acct_key)
+        ip_auth_burst_limiter.record_failure(burst_key)
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
     login_failure_limiter.clear(acct_key)
@@ -459,12 +468,15 @@ def ed25519_challenge(payload: Ed25519ChallengeRequest, request: Request, conn: 
 @app.post("/api/v1/auth/ed25519/verify")
 def ed25519_verify(payload: Ed25519VerifyRequest, request: Request, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
     ip = _client_ip(request)
+    burst_key = f"burst:{ip}"
     acct_key = f"ed_acct:{ip}:{payload.identifier.strip().lower()}"
+    ip_auth_burst_limiter.check(burst_key)
     login_failure_limiter.check(acct_key)
 
     sub = _find_subscriber_by_identifier(conn, payload.identifier)
     if sub is None or not sub["ed25519_public_key"]:
         login_failure_limiter.record_failure(acct_key)
+        ip_auth_burst_limiter.record_failure(burst_key)
         raise HTTPException(status_code=401, detail="Invalid subscriber or missing Ed25519 key")
 
     with conn.transaction():
@@ -479,12 +491,15 @@ def ed25519_verify(payload: Ed25519VerifyRequest, request: Request, conn: Connec
         ).fetchone()
         if chal is None or chal["used_at"] is not None:
             login_failure_limiter.record_failure(acct_key)
+            ip_auth_burst_limiter.record_failure(burst_key)
             raise HTTPException(status_code=401, detail="Challenge nonce not found or already used")
         if chal["expires_at"] < datetime.now(timezone.utc):
             login_failure_limiter.record_failure(acct_key)
+            ip_auth_burst_limiter.record_failure(burst_key)
             raise HTTPException(status_code=401, detail="Challenge nonce expired")
         if not verify_ed25519_signature(sub["ed25519_public_key"], payload.nonce, payload.signature):
             login_failure_limiter.record_failure(acct_key)
+            ip_auth_burst_limiter.record_failure(burst_key)
             raise HTTPException(status_code=401, detail="Invalid Ed25519 signature")
 
         conn.execute("UPDATE auth_challenges SET used_at = NOW() WHERE id = %s", (chal["id"],))
@@ -513,12 +528,12 @@ def get_sip_credentials(
     settings = get_settings()
     acct = sub["account_code"]
     auth_row = conn.execute(
-        "SELECT username, password, realm FROM ps_auths WHERE id = %s",
+        "SELECT username, realm, auth_type, md5_cred FROM ps_auths WHERE id = %s",
         (sub["sip_username"],),
     ).fetchone()
-    if auth_row and auth_row["password"]:
-        sip_password = auth_row["password"]
+    if auth_row and auth_row["md5_cred"]:
         sip_realm = auth_row["realm"] or settings.sip_domain
+        sip_password = settings.sip_seed_passwords.get(acct) or derive_sip_password(sub["sip_username"], sip_realm)
     else:
         sip_password = settings.sip_seed_passwords.get(acct)
         sip_realm = settings.sip_domain

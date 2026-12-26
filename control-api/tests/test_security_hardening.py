@@ -162,3 +162,44 @@ def test_enum_list_scoped_to_caller_and_peered_voip(client: TestClient):
 def test_docs_disabled_when_flag_false(client: TestClient):
     assert client.get("/docs").status_code == 404
     assert client.get("/openapi.json").status_code == 404
+
+
+def test_pure_ip_burst_limiter_blocks_credential_spraying(client: TestClient):
+    for i in range(30):
+        res = client.post(
+            "/api/v1/auth/login",
+            json={"identifier": f"spray_{i}", "password": "wrong-password"},
+        )
+        assert res.status_code == 401, f"Spray attempt {i + 1}: expected 401, got {res.status_code}"
+    thirty_first = client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "spray_30", "password": "wrong-password"},
+    )
+    assert thirty_first.status_code == 429
+
+
+def test_ps_auths_uses_md5_with_zero_plaintext_passwords(client: TestClient):
+    acct = f"md5_{uuid.uuid4().hex[:6]}"
+    try:
+        reg = client.post(
+            "/api/v1/auth/register",
+            json={"account_code": acct, "display_name": "MD5 Test", "password": "strong-password-md5"},
+        )
+        assert reg.status_code == 201, reg.text
+        pool = init_pool()
+        with pool.connection() as conn:
+            rows = conn.execute("SELECT id, auth_type, password, md5_cred FROM ps_auths").fetchall()
+            assert rows, "Expected ps_auths rows"
+            for row in rows:
+                assert row["auth_type"] == "md5", f"Expected md5 for {row['id']}, got {row['auth_type']}"
+                assert row["password"] is None, f"Plaintext password remained for {row['id']}"
+                assert row["md5_cred"] and len(row["md5_cred"]) == 32, f"Invalid md5_cred for {row['id']}"
+    finally:
+        pool = init_pool()
+        with pool.connection() as conn:
+            with conn.transaction():
+                conn.execute("DELETE FROM ps_endpoints WHERE id = %s", (acct,))
+                conn.execute("DELETE FROM ps_auths WHERE id = %s", (acct,))
+                conn.execute("DELETE FROM ps_aors WHERE id = %s", (acct,))
+                conn.execute("DELETE FROM private_enum_records WHERE number_e164 = %s", (acct,))
+                conn.execute("DELETE FROM subscribers WHERE account_code = %s", (acct,))
