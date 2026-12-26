@@ -253,3 +253,53 @@ def test_smart_hybrid_router_enum_and_cdr_cost_logging(client: TestClient, clean
     assert cdrs.status_code == 200
     ids = {row["call_id"] for row in cdrs.json()}
     assert {cid_ip, cid_peer, cid_carrier}.issubset(ids)
+
+
+def test_phase6_failover_resolution_and_cdr_recording(client: TestClient, cleanup_registry):
+    suffix = uuid.uuid4().hex[:6]
+    cid_fo = f"pytest-fo-{suffix}"
+    cleanup_registry["call_ids"].append(cid_fo)
+
+    # Resolve hybrid subscriber +918000001002 -> primary ROUTE_FREE_IP + fallback +919999000002
+    r = client.get(
+        "/api/v1/route/resolve",
+        params={"target": "+918000001002", "caller": "1001", "call_id": cid_fo},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["primary_route"]["route_decision"] == "ROUTE_FREE_IP"
+    assert body["fallback_route"]["route_decision"] == "ROUTE_FAILOVER_CARRIER"
+    assert body["fallback_route"]["target"] == "+919999000002"
+    assert body["fallback_number"] == "+919999000002"
+    assert "reachability" in body
+
+    # Simulate Asterisk triggering instant IP -> Carrier failover
+    fo = client.post(
+        "/api/v1/cdrs/failover",
+        json={
+            "call_id": cid_fo,
+            "reason": "IP_OFFLINE_UNAVAILABLE",
+            "fallback_target": "+919999000002",
+        },
+    )
+    assert fo.status_code == 200, fo.text
+    fo_body = fo.json()
+    assert fo_body["attempted_route"] == "ROUTE_FREE_IP"
+    assert fo_body["final_route"] == "ROUTE_FAILOVER_CARRIER"
+    assert fo_body["failover_reason"] == "IP_OFFLINE_UNAVAILABLE"
+    assert isinstance(fo_body["failover_ms"], int) and fo_body["failover_ms"] >= 0
+
+    # Finalize failover call with 60s billed -> pro-rata cost equals 1 min mock carrier rate
+    fin = client.post(
+        "/api/v1/cdrs/complete",
+        json={"call_id": cid_fo, "disposition": "ANSWERED", "duration_sec": 62, "billsec": 60},
+    )
+    assert fin.status_code == 200, fin.text
+    fin_body = fin.json()
+    assert fin_body["final_route"] == "ROUTE_FAILOVER_CARRIER"
+    assert fin_body["estimated_cost_inr"] == pytest.approx(fin_body["cost_per_min_inr"], rel=1e-4)
+
+    # Confirm by-call-id endpoint returns exact record
+    by_id = client.get(f"/api/v1/cdrs/by-call-id/{cid_fo}")
+    assert by_id.status_code == 200
+    assert by_id.json()["failover_reason"] == "IP_OFFLINE_UNAVAILABLE"

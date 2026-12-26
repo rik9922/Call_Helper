@@ -86,6 +86,8 @@ services:
       CLI_1003: ${CLI_1003}
       TRUNK_AUTH_USER: ${TRUNK_AUTH_USER}
       TRUNK_AUTH_PASS: ${TRUNK_AUTH_PASS}
+      ASTERISK_ARI_USER: ${ASTERISK_ARI_USER}
+      ASTERISK_ARI_PASS: ${ASTERISK_ARI_PASS}
     depends_on:
       postgres:
         condition: service_healthy
@@ -101,6 +103,7 @@ services:
       - ./asterisk-core/config/pjsip.conf.tmpl:/opt/callhelper/pjsip.conf.tmpl:ro
       - ./asterisk-core/config/odbc.ini.tmpl:/opt/callhelper/odbc.ini.tmpl:ro
       - ./asterisk-core/config/res_odbc.conf.tmpl:/opt/callhelper/res_odbc.conf.tmpl:ro
+      - ./asterisk-core/config/ari.conf.tmpl:/opt/callhelper/ari.conf.tmpl:ro
       - ./asterisk-core/config/extconfig.conf:/etc/asterisk/extconfig.conf:ro
       - ./asterisk-core/config/sorcery.conf:/etc/asterisk/sorcery.conf:ro
       - ./asterisk-core/config/modules.conf:/etc/asterisk/modules.conf:ro
@@ -236,6 +239,9 @@ services:
       MOCK_CARRIER_RATE_PER_MIN_INR: ${MOCK_CARRIER_RATE_PER_MIN_INR:-0.3500}
       JWT_SECRET: ${JWT_SECRET}
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
+      ASTERISK_ARI_URL: http://172.28.0.30:8088
+      ASTERISK_ARI_USER: ${ASTERISK_ARI_USER}
+      ASTERISK_ARI_PASS: ${ASTERISK_ARI_PASS}
     ports:
       - "127.0.0.1:8000:8000"
     networks:

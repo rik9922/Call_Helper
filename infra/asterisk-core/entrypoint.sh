@@ -27,6 +27,11 @@ sed \
   -e "s|\${POSTGRES_PASSWORD}|${POSTGRES_PASSWORD}|g" \
   /opt/callhelper/res_odbc.conf.tmpl > /etc/asterisk/res_odbc.conf
 
+sed \
+  -e "s|\${ASTERISK_ARI_USER}|${ASTERISK_ARI_USER}|g" \
+  -e "s|\${ASTERISK_ARI_PASS}|${ASTERISK_ARI_PASS}|g" \
+  /opt/callhelper/ari.conf.tmpl > /etc/asterisk/ari.conf
+
 # Make readable TLS cert copies in case Asterisk runs as non-root
 mkdir -p /tmp/certs
 cp /etc/asterisk/certs/localhost+lan.pem /tmp/certs/localhost+lan.pem

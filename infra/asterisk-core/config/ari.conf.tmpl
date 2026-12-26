@@ -1,0 +1,11 @@
+; Call_Helper asterisk-core ARI read-only configuration (Phase 6)
+; Used by control-api to expose live PJSIP contact reachability hints on /api/v1/route/resolve.
+
+[general]
+enabled = yes
+pretty = no
+
+[${ASTERISK_ARI_USER}]
+type = user
+read_only = yes
+password = ${ASTERISK_ARI_PASS}

@@ -24,6 +24,7 @@ declare global {
     __CALLHELPER_WEBRTC__?: {
       registrationStatus: RegistrationStatus;
       callPhase: CallPhase;
+      callId: string;
       remoteParty: string;
       telemetry: WebRtcTelemetry;
       wssUrl: string;
@@ -37,6 +38,7 @@ export interface SipPhoneApi {
   wssUrl: string;
   iceServers: RTCIceServer[];
   callPhase: CallPhase;
+  callId: string;
   remoteParty: string;
   callDurationSec: number;
   isMuted: boolean;
@@ -68,6 +70,7 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
   const [registrationStatus, setRegistrationStatus] = useState<RegistrationStatus>("DISCONNECTED");
   const [registrationError, setRegistrationError] = useState<string | null>(null);
   const [callPhase, setCallPhase] = useState<CallPhase>("IDLE");
+  const [callId, setCallId] = useState<string>("");
   const [remoteParty, setRemoteParty] = useState<string>("");
   const [callDurationSec, setCallDurationSec] = useState<number>(0);
   const [isMuted, setIsMuted] = useState<boolean>(false);
@@ -268,6 +271,11 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
     (session: Session, party: string, initialPhase: CallPhase) => {
       sessionRef.current = session;
       setRemoteParty(party);
+      const reqCallId =
+        session instanceof Inviter || session instanceof Invitation
+          ? session.request?.callId ?? ""
+          : "";
+      setCallId(reqCallId || session.dialog?.callId || "");
       setCallPhase(initialPhase);
       setIsMuted(false);
       setIsHeld(false);
@@ -312,6 +320,7 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
           }
           sessionRef.current = null;
           setCallPhase("IDLE");
+          setCallId("");
           setRemoteParty("");
           setIsMuted(false);
           setIsHeld(false);
@@ -334,11 +343,12 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
     window.__CALLHELPER_WEBRTC__ = {
       registrationStatus,
       callPhase,
+      callId,
       remoteParty,
       telemetry,
       wssUrl: credentials?.wss_url ?? "",
     };
-  }, [registrationStatus, callPhase, remoteParty, telemetry, credentials]);
+  }, [registrationStatus, callPhase, callId, remoteParty, telemetry, credentials]);
 
   useEffect(() => {
     if (!credentials) {
@@ -640,6 +650,7 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
     wssUrl: credentials?.wss_url ?? "",
     iceServers: credentials?.ice_servers ?? [],
     callPhase,
+    callId,
     remoteParty,
     callDurationSec,
     isMuted,

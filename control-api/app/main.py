@@ -24,7 +24,7 @@ from app.numbering import (
     reclaim_idle_numbers,
     sync_enum_for_local_number,
 )
-from app.router_logic import complete_cdr, resolve_route
+from app.router_logic import complete_cdr, record_failover, resolve_route
 from app.security import (
     create_access_token,
     get_current_subscriber,
@@ -195,6 +195,13 @@ class RouteResolveRequest(BaseModel):
     log_cdr: bool = True
 
 
+class CdrFailoverRequest(BaseModel):
+    call_id: str
+    reason: str = Field(..., min_length=1, max_length=64)
+    fallback_target: str = Field(..., min_length=1, max_length=64)
+    fallback_sip_target: str | None = None
+
+
 class CdrCompleteRequest(BaseModel):
     call_id: str
     disposition: Literal["ANSWERED", "NO_ANSWER", "BUSY", "FAILED"]
@@ -224,6 +231,7 @@ def _serialize_subscriber(row: dict[str, Any]) -> dict[str, Any]:
         "sip_realm": row["sip_realm"],
         "auth_method": row["auth_method"],
         "has_ed25519_key": bool(row.get("ed25519_public_key")),
+        "fallback_pstn_number": row.get("fallback_pstn_number"),
         "is_active": row["is_active"],
     }
 
@@ -740,14 +748,14 @@ def route_resolve_post(payload: RouteResolveRequest, conn: Connection = Depends(
 @app.get("/api/v1/cdrs")
 def list_cdrs(
     limit: int = Query(default=50, ge=1, le=500),
-    route_decision: Literal["ROUTE_FREE_IP", "ROUTE_MOCK_CARRIER"] | None = Query(default=None),
+    route_decision: Literal["ROUTE_FREE_IP", "ROUTE_MOCK_CARRIER", "ROUTE_FAILOVER_CARRIER"] | None = Query(default=None),
     conn: Connection = Depends(get_conn),
 ) -> list[dict[str, Any]]:
     if route_decision:
         rows = conn.execute(
             """
             SELECT * FROM call_detail_records
-            WHERE route_decision = %s
+            WHERE COALESCE(final_route, route_decision) = %s
             ORDER BY id DESC
             LIMIT %s
             """,
@@ -762,6 +770,36 @@ def list_cdrs(
         r["cost_per_min_inr"] = float(r["cost_per_min_inr"])
         r["estimated_cost_inr"] = float(r["estimated_cost_inr"])
     return rows
+
+
+@app.get("/api/v1/cdrs/by-call-id/{call_id}")
+def get_cdr_by_call_id(call_id: str, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT * FROM call_detail_records WHERE call_id = %s ORDER BY id DESC LIMIT 1",
+        (call_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"No CDR found for call_id={call_id}")
+    row["cost_per_min_inr"] = float(row["cost_per_min_inr"])
+    row["estimated_cost_inr"] = float(row["estimated_cost_inr"])
+    return row
+
+
+@app.post("/api/v1/cdrs/failover")
+def mark_cdr_failover(payload: CdrFailoverRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    with conn.transaction():
+        updated = record_failover(
+            conn,
+            payload.call_id,
+            payload.reason,
+            payload.fallback_target,
+            payload.fallback_sip_target,
+        )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"No CDR found for call_id={payload.call_id}")
+    updated["cost_per_min_inr"] = float(updated["cost_per_min_inr"])
+    updated["estimated_cost_inr"] = float(updated["estimated_cost_inr"])
+    return updated
 
 
 @app.post("/api/v1/cdrs/complete")

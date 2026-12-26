@@ -34,11 +34,20 @@ export interface PoolResponse {
   numbers: VirtualNumber[];
 }
 
+export type RouteDecision = "ROUTE_FREE_IP" | "ROUTE_MOCK_CARRIER" | "ROUTE_FAILOVER_CARRIER";
+
+export interface RouteReachability {
+  online: boolean | null;
+  state: string;
+  channel_count?: number;
+  source: string;
+}
+
 export interface RouteResolution {
   call_id: string;
   callee_raw: string;
   callee_normalized: string;
-  route_decision: "ROUTE_FREE_IP" | "ROUTE_MOCK_CARRIER";
+  route_decision: RouteDecision;
   owner_type: string;
   sip_target: string;
   dial_target: string;
@@ -46,6 +55,24 @@ export interface RouteResolution {
   cost_per_min_inr: number;
   reason: string;
   cdr_id: number | null;
+  primary_route?: {
+    route_decision: RouteDecision;
+    owner_type: string;
+    target: string;
+    sip_uri: string;
+    dial_target?: string;
+    cost_per_min_inr: number;
+  };
+  fallback_route?: {
+    route_decision: RouteDecision;
+    target: string;
+    sip_target: string;
+    dial_target: string;
+    cost_per_min_inr: number;
+  } | null;
+  fallback_number?: string;
+  reachability?: RouteReachability;
+  ip_online?: boolean | null;
 }
 
 export interface CdrRecord {
@@ -55,7 +82,11 @@ export interface CdrRecord {
   caller_cli: string;
   callee_raw: string;
   callee_normalized: string;
-  route_decision: "ROUTE_FREE_IP" | "ROUTE_MOCK_CARRIER";
+  route_decision: RouteDecision;
+  attempted_route?: RouteDecision | null;
+  final_route?: RouteDecision | null;
+  failover_reason?: string | null;
+  failover_ms?: number | null;
   sip_target: string;
   cost_per_min_inr: number;
   estimated_cost_inr: number;

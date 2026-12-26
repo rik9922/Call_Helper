@@ -1,9 +1,13 @@
-"""Private ENUM lookup, Smart Hybrid Router, and CDR cost logging."""
+"""Private ENUM lookup, Smart Hybrid Router, Phase 6 Failover, and CDR cost logging."""
 
 from __future__ import annotations
 
+import base64
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+import json
 from typing import Any
+from urllib import error as url_error, parse as url_parse, request as url_request
 import uuid
 
 from psycopg import Connection
@@ -11,6 +15,32 @@ from psycopg.types.json import Jsonb
 
 from app.config import get_settings
 from app.numbering import normalize_number, resolve_caller_cli
+
+
+def _probe_pjsip_reachability(local_user: str) -> dict[str, Any]:
+    """Query Asterisk ARI read-only endpoint state for a live reachability hint."""
+    settings = get_settings()
+    if not settings.asterisk_ari_url or not settings.asterisk_ari_user or not settings.asterisk_ari_pass:
+        return {"online": None, "state": "unknown", "source": "ari_unconfigured"}
+
+    encoded_user = url_parse.quote(local_user, safe="")
+    url = f"{settings.asterisk_ari_url}/ari/endpoints/PJSIP/{encoded_user}"
+    creds = base64.b64encode(
+        f"{settings.asterisk_ari_user}:{settings.asterisk_ari_pass}".encode("utf-8")
+    ).decode("ascii")
+    req = url_request.Request(url, headers={"Authorization": f"Basic {creds}"})
+    try:
+        with url_request.urlopen(req, timeout=0.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        state = str(data.get("state") or "unknown").lower()
+        return {
+            "online": state == "online",
+            "state": state,
+            "channel_count": len(data.get("channel_ids") or []),
+            "source": "asterisk_ari",
+        }
+    except (url_error.URLError, url_error.HTTPError, TimeoutError, ValueError, OSError):
+        return {"online": None, "state": "unknown", "source": "asterisk_ari_unreachable"}
 
 
 def resolve_route(
@@ -21,11 +51,12 @@ def resolve_route(
     call_id: str | None = None,
     log_cdr: bool = True,
 ) -> dict[str, Any]:
-    """Query Private ENUM first; return ROUTE_FREE_IP (₹0.00/min) or fallback ROUTE_MOCK_CARRIER."""
+    """Query Private ENUM first; return primary IP route + optional carrier fallback."""
     settings = get_settings()
     normalized = normalize_number(target_raw)
     resolved_cli = resolve_caller_cli(conn, caller_account, override_cli)
     effective_call_id = call_id or f"route-{uuid.uuid4().hex[:12]}"
+    carrier_rate = settings.mock_carrier_rate_per_min_inr.quantize(Decimal("0.0001"))
 
     # Lookup 1: exact normalized match in Private ENUM / peered IP registry
     enum_row = conn.execute(
@@ -39,26 +70,77 @@ def resolve_route(
         (normalized,),
     ).fetchone()
 
+    fallback_number = ""
+    fallback_dial_target = ""
+    fallback_sip_target = ""
+    fallback_route: dict[str, Any] | None = None
+    primary_route: dict[str, Any]
+    reachability: dict[str, Any]
+
     if enum_row:
         decision = "ROUTE_FREE_IP"
         sip_target = enum_row["sip_uri"]
-        # Extract clean Asterisk dial target for local endpoints
         local_user = sip_target.replace("sip:", "", 1).split("@", 1)[0]
-        dial_target = local_user if enum_row["owner_type"] == "local" else sip_target
-        cost_per_min = Decimal("0.0000")
-        reason = f"Private ENUM match ({enum_row['owner_type']}: {enum_row['sip_uri']})"
         owner_type = enum_row["owner_type"]
+        dial_target = local_user if owner_type == "local" else sip_target
+        cost_per_min = Decimal("0.0000")
+        reason = f"Private ENUM match ({owner_type}: {enum_row['sip_uri']})"
+
+        primary_route = {
+            "route_decision": "ROUTE_FREE_IP",
+            "owner_type": owner_type,
+            "target": dial_target,
+            "sip_uri": sip_target,
+            "cost_per_min_inr": 0.0,
+        }
+
+        if owner_type == "local":
+            # Look up subscriber's optional carrier/SIM failover number
+            # Companion aliases like 1002-sip map back to subscriber 1002 if exact match missing
+            sub_lookup_user = local_user[:-4] if local_user.endswith("-sip") else local_user
+            sub_fb = conn.execute(
+                """
+                SELECT fallback_pstn_number
+                FROM subscribers
+                WHERE sip_username = %s OR account_code = %s
+                LIMIT 1
+                """,
+                (sub_lookup_user, sub_lookup_user),
+            ).fetchone()
+            if sub_fb and sub_fb["fallback_pstn_number"]:
+                fb_norm = normalize_number(sub_fb["fallback_pstn_number"])
+                fallback_number = fb_norm
+                fallback_sip_target = f"sip:{fb_norm}@{settings.mock_carrier_trunk}"
+                fallback_dial_target = f"PJSIP/{fb_norm}@{settings.mock_carrier_trunk}"
+                fallback_route = {
+                    "route_decision": "ROUTE_FAILOVER_CARRIER",
+                    "target": fb_norm,
+                    "sip_target": fallback_sip_target,
+                    "dial_target": fallback_dial_target,
+                    "cost_per_min_inr": float(carrier_rate),
+                }
+            reachability = _probe_pjsip_reachability(local_user)
+        else:
+            reachability = {"online": True, "state": "peered_voip", "source": "private_enum"}
     else:
         decision = "ROUTE_MOCK_CARRIER"
         sip_target = f"sip:{normalized}@{settings.mock_carrier_trunk}"
         dial_target = f"PJSIP/{normalized}@{settings.mock_carrier_trunk}"
-        cost_per_min = settings.mock_carrier_rate_per_min_inr.quantize(Decimal("0.0001"))
+        cost_per_min = carrier_rate
         reason = "No reachable Private ENUM/IP entry; falling back to simulated carrier trunk"
         owner_type = "mock_carrier"
+        primary_route = {
+            "route_decision": "ROUTE_MOCK_CARRIER",
+            "owner_type": owner_type,
+            "target": normalized,
+            "sip_uri": sip_target,
+            "dial_target": dial_target,
+            "cost_per_min_inr": float(carrier_rate),
+        }
+        reachability = {"online": False, "state": "carrier_only", "source": "private_enum_miss"}
 
     cdr_id: int | None = None
     if log_cdr:
-        # Update caller's active CLI last_used_at if known
         conn.execute(
             """
             UPDATE virtual_numbers
@@ -67,16 +149,15 @@ def resolve_route(
             """,
             (resolved_cli,),
         )
-        # Simulated 1-minute reservation cost logged up front on carrier fallback; finalized on hangup.
         initial_est = cost_per_min if decision == "ROUTE_MOCK_CARRIER" else Decimal("0.0000")
         cdr = conn.execute(
             """
             INSERT INTO call_detail_records (
                 call_id, caller_account, caller_cli, callee_raw, callee_normalized,
-                route_decision, sip_target, cost_per_min_inr, estimated_cost_inr,
-                disposition, metadata
+                route_decision, attempted_route, final_route, sip_target,
+                cost_per_min_inr, estimated_cost_inr, disposition, metadata
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'ROUTED', %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'ROUTED', %s)
             RETURNING id
             """,
             (
@@ -86,10 +167,19 @@ def resolve_route(
                 target_raw,
                 normalized,
                 decision,
+                decision,
+                decision,
                 sip_target,
                 cost_per_min,
                 initial_est,
-                Jsonb({"owner_type": owner_type, "reason": reason}),
+                Jsonb(
+                    {
+                        "owner_type": owner_type,
+                        "reason": reason,
+                        "fallback_number": fallback_number or None,
+                        "reachability": reachability,
+                    }
+                ),
             ),
         ).fetchone()
         cdr_id = int(cdr["id"])
@@ -106,7 +196,70 @@ def resolve_route(
         "cost_per_min_inr": float(cost_per_min),
         "reason": reason,
         "cdr_id": cdr_id,
+        # Phase 6 structured failover fields (plus flat strings for Asterisk JSON_DECODE)
+        "primary_route": primary_route,
+        "fallback_route": fallback_route,
+        "fallback_number": fallback_number,
+        "fallback_dial_target": fallback_dial_target,
+        "fallback_sip_target": fallback_sip_target,
+        "reachability": reachability,
+        "ip_online": bool(reachability["online"]) if reachability["online"] is not None else None,
     }
+
+
+def record_failover(
+    conn: Connection,
+    call_id: str,
+    reason: str,
+    fallback_target: str,
+    fallback_sip_target: str | None = None,
+) -> dict[str, Any] | None:
+    """Record live IP -> Carrier failover on an in-flight call and compute failover_ms."""
+    settings = get_settings()
+    carrier_rate = settings.mock_carrier_rate_per_min_inr.quantize(Decimal("0.0001"))
+
+    row = conn.execute(
+        """
+        SELECT id, started_at, attempted_route, metadata
+        FROM call_detail_records
+        WHERE call_id = %s
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (call_id,),
+    ).fetchone()
+    if row is None:
+        return None
+
+    now = datetime.now(timezone.utc)
+    started_at = row["started_at"]
+    if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=timezone.utc)
+    failover_ms = max(0, int((now - started_at).total_seconds() * 1000))
+    sip_target = fallback_sip_target or f"sip:{fallback_target}@{settings.mock_carrier_trunk}"
+    meta = dict(row["metadata"] or {})
+    meta.update({"failover_reason": reason, "fallback_target": fallback_target, "failover_ms": failover_ms})
+
+    updated = conn.execute(
+        """
+        UPDATE call_detail_records
+        SET route_decision = 'ROUTE_FAILOVER_CARRIER',
+            attempted_route = COALESCE(attempted_route, 'ROUTE_FREE_IP'),
+            final_route = 'ROUTE_FAILOVER_CARRIER',
+            failover_reason = %s,
+            failover_ms = %s,
+            sip_target = %s,
+            cost_per_min_inr = %s,
+            estimated_cost_inr = %s,
+            metadata = %s
+        WHERE id = %s
+        RETURNING id, call_id, caller_account, caller_cli, callee_normalized,
+                  route_decision, attempted_route, final_route, failover_reason, failover_ms,
+                  sip_target, cost_per_min_inr, estimated_cost_inr, disposition, started_at
+        """,
+        (reason, failover_ms, sip_target, carrier_rate, carrier_rate, Jsonb(meta), row["id"]),
+    ).fetchone()
+    return updated
 
 
 def complete_cdr(
@@ -119,7 +272,7 @@ def complete_cdr(
     """Finalize CDR on call hangup and calculate pro-rata simulated cost in INR."""
     row = conn.execute(
         """
-        SELECT id, cost_per_min_inr, route_decision
+        SELECT id, cost_per_min_inr, route_decision, final_route
         FROM call_detail_records
         WHERE call_id = %s
         ORDER BY id DESC
@@ -130,8 +283,9 @@ def complete_cdr(
     if row is None:
         return None
 
+    effective_route = row["final_route"] or row["route_decision"]
     cost_per_min = Decimal(str(row["cost_per_min_inr"]))
-    if disposition == "ANSWERED" and billsec > 0 and row["route_decision"] == "ROUTE_MOCK_CARRIER":
+    if disposition == "ANSWERED" and billsec > 0 and effective_route in ("ROUTE_MOCK_CARRIER", "ROUTE_FAILOVER_CARRIER"):
         est_cost = (cost_per_min * Decimal(billsec) / Decimal(60)).quantize(
             Decimal("0.0001"), rounding=ROUND_HALF_UP
         )
@@ -145,10 +299,13 @@ def complete_cdr(
             duration_sec = %s,
             billsec = %s,
             estimated_cost_inr = %s,
+            final_route = COALESCE(final_route, route_decision),
+            attempted_route = COALESCE(attempted_route, route_decision),
             ended_at = NOW()
         WHERE id = %s
         RETURNING id, call_id, caller_account, caller_cli, callee_normalized,
-                  route_decision, sip_target, cost_per_min_inr, estimated_cost_inr,
+                  route_decision, attempted_route, final_route, failover_reason, failover_ms,
+                  sip_target, cost_per_min_inr, estimated_cost_inr,
                   disposition, duration_sec, billsec, started_at, ended_at
         """,
         (disposition, max(duration_sec, 0), max(billsec, 0), est_cost, row["id"]),

@@ -3,11 +3,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
-import type { CdrRecord } from "@/lib/types";
+import type { CdrRecord, RouteDecision } from "@/lib/types";
 
 export function HistoryView() {
   const [cdrs, setCdrs] = useState<CdrRecord[]>([]);
-  const [filter, setFilter] = useState<"ALL" | "ROUTE_FREE_IP" | "ROUTE_MOCK_CARRIER">("ALL");
+  const [filter, setFilter] = useState<"ALL" | RouteDecision>("ALL");
   const [loading, setLoading] = useState(false);
 
   const load = useCallback(async () => {
@@ -25,25 +25,25 @@ export function HistoryView() {
   }, [load]);
 
   const totalCalls = cdrs.length;
-  const freeIpCalls = cdrs.filter((c) => c.route_decision === "ROUTE_FREE_IP").length;
+  const freeIpCalls = cdrs.filter((c) => (c.final_route ?? c.route_decision) === "ROUTE_FREE_IP").length;
+  const failoverCalls = cdrs.filter((c) => (c.final_route ?? c.route_decision) === "ROUTE_FAILOVER_CARRIER").length;
   const freeRatio = totalCalls > 0 ? Math.round((freeIpCalls / totalCalls) * 100) : 0;
   const totalCost = cdrs.reduce((sum, c) => sum + c.estimated_cost_inr, 0);
-  const totalBillsec = cdrs.reduce((sum, c) => sum + c.billsec, 0);
 
   return (
     <div className="space-y-6">
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard label="Total Calls" value={String(totalCalls)} />
         <KpiCard label="Free IP Ratio" value={`${freeRatio}%`} tone="emerald" />
+        <KpiCard label="Auto-Failovers" value={String(failoverCalls)} tone="amber" />
         <KpiCard label="Simulated Spend" value={`₹${totalCost.toFixed(4)}`} tone="amber" />
-        <KpiCard label="Billed Seconds" value={`${totalBillsec}s`} />
       </section>
 
       <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <h2 className="text-base font-semibold text-slate-900">Call History & Route Analytics</h2>
           <div className="flex flex-wrap items-center gap-2">
-            {(["ALL", "ROUTE_FREE_IP", "ROUTE_MOCK_CARRIER"] as const).map((key) => (
+            {(["ALL", "ROUTE_FREE_IP", "ROUTE_FAILOVER_CARRIER", "ROUTE_MOCK_CARRIER"] as const).map((key) => (
               <button
                 key={key}
                 type="button"
@@ -54,7 +54,13 @@ export function HistoryView() {
                     : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
                 }`}
               >
-                {key === "ALL" ? "All Routes" : key === "ROUTE_FREE_IP" ? "Free IP / ENUM" : "Mock Carrier"}
+                {key === "ALL"
+                  ? "All Routes"
+                  : key === "ROUTE_FREE_IP"
+                  ? "Free IP ₹0"
+                  : key === "ROUTE_FAILOVER_CARRIER"
+                  ? "IP → Carrier Failover"
+                  : "Mock Carrier"}
               </button>
             ))}
             <button
@@ -75,6 +81,7 @@ export function HistoryView() {
                 <th className="px-4 py-3 rounded-tl-lg">Callee</th>
                 <th className="px-4 py-3">Caller CLI</th>
                 <th className="px-4 py-3">Route</th>
+                <th className="px-4 py-3">Failover</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-4 py-3">Billsec</th>
                 <th className="px-4 py-3">Cost (₹)</th>
@@ -84,44 +91,60 @@ export function HistoryView() {
             <tbody className="divide-y divide-slate-100">
               {cdrs.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-8 text-center text-slate-400 text-sm">
+                  <td colSpan={8} className="px-4 py-8 text-center text-slate-400 text-sm">
                     No calls logged yet. Place a call from the Dialer tab.
                   </td>
                 </tr>
               ) : (
-                cdrs.map((cdr) => (
-                  <tr key={cdr.id} className="hover:bg-slate-50/60">
-                    <th scope="row" className="px-4 py-3 font-mono font-medium text-slate-900 tabular-nums whitespace-nowrap">
-                      {cdr.callee_normalized}
-                    </th>
-                    <td data-label="Caller CLI" className="px-4 py-3 font-mono text-xs text-slate-600 tabular-nums">
-                      {cdr.caller_cli}
-                    </td>
-                    <td data-label="Route" className="px-4 py-3">
-                      <span
-                        className={`inline-flex px-2 py-0.5 text-xs font-medium rounded-full border whitespace-nowrap ${
-                          cdr.route_decision === "ROUTE_FREE_IP"
-                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                            : "bg-amber-50 text-amber-800 border-amber-200"
-                        }`}
-                      >
-                        {cdr.route_decision === "ROUTE_FREE_IP" ? "Free IP (₹0)" : "Mock Carrier"}
-                      </span>
-                    </td>
-                    <td data-label="Status" className="px-4 py-3 text-xs font-medium text-slate-700">
-                      {cdr.disposition}
-                    </td>
-                    <td data-label="Billsec" className="px-4 py-3 tabular-nums text-slate-700">
-                      {cdr.billsec}s
-                    </td>
-                    <td data-label="Cost (₹)" className="px-4 py-3 tabular-nums font-mono text-xs text-slate-900">
-                      ₹{cdr.estimated_cost_inr.toFixed(4)}
-                    </td>
-                    <td data-label="Started" className="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">
-                      {new Date(cdr.started_at).toLocaleTimeString()}
-                    </td>
-                  </tr>
-                ))
+                cdrs.map((cdr) => {
+                  const finalRoute = cdr.final_route ?? cdr.route_decision;
+                  const isFailover = finalRoute === "ROUTE_FAILOVER_CARRIER";
+                  const isFreeIp = finalRoute === "ROUTE_FREE_IP";
+                  return (
+                    <tr key={cdr.id} className="hover:bg-slate-50/60">
+                      <th scope="row" className="px-4 py-3 font-mono font-medium text-slate-900 tabular-nums whitespace-nowrap">
+                        {cdr.callee_normalized}
+                      </th>
+                      <td data-label="Caller CLI" className="px-4 py-3 font-mono text-xs text-slate-600 tabular-nums">
+                        {cdr.caller_cli}
+                      </td>
+                      <td data-label="Route" className="px-4 py-3">
+                        <span
+                          className={`inline-flex px-2 py-0.5 text-xs font-medium rounded-full border whitespace-nowrap ${
+                            isFreeIp
+                              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                              : isFailover
+                              ? "bg-orange-50 text-orange-800 border-orange-300"
+                              : "bg-amber-50 text-amber-800 border-amber-200"
+                          }`}
+                        >
+                          {isFreeIp
+                            ? "Free IP ₹0"
+                            : isFailover
+                            ? "IP Offline → Auto-Switched to Carrier"
+                            : "Mock Carrier"}
+                        </span>
+                      </td>
+                      <td data-label="Failover" className="px-4 py-3 font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                        {cdr.failover_reason
+                          ? `${cdr.failover_reason}${cdr.failover_ms != null ? ` (${cdr.failover_ms} ms)` : ""}`
+                          : "—"}
+                      </td>
+                      <td data-label="Status" className="px-4 py-3 text-xs font-medium text-slate-700">
+                        {cdr.disposition}
+                      </td>
+                      <td data-label="Billsec" className="px-4 py-3 tabular-nums text-slate-700">
+                        {cdr.billsec}s
+                      </td>
+                      <td data-label="Cost (₹)" className="px-4 py-3 tabular-nums font-mono text-xs text-slate-900">
+                        ₹{cdr.estimated_cost_inr.toFixed(4)}
+                      </td>
+                      <td data-label="Started" className="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">
+                        {new Date(cdr.started_at).toLocaleTimeString()}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

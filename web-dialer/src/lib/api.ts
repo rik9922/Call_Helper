@@ -123,11 +123,14 @@ export const api = {
     return apiFetch<RouteResolution>(`/api/v1/route/resolve?${qs.toString()}`);
   },
 
-  getCdrs: (limit = 100, routeDecision?: "ROUTE_FREE_IP" | "ROUTE_MOCK_CARRIER") => {
+  getCdrs: (limit = 100, routeDecision?: "ROUTE_FREE_IP" | "ROUTE_MOCK_CARRIER" | "ROUTE_FAILOVER_CARRIER") => {
     const qs = new URLSearchParams({ limit: String(limit) });
     if (routeDecision) qs.set("route_decision", routeDecision);
     return apiFetch<CdrRecord[]>(`/api/v1/cdrs?${qs.toString()}`);
   },
+
+  getCdrByCallId: (callId: string) =>
+    apiFetch<CdrRecord>(`/api/v1/cdrs/by-call-id/${encodeURIComponent(callId)}`),
 
   getEnum: () => apiFetch<EnumRecord[]>("/api/v1/enum"),
 

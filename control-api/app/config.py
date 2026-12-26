@@ -31,6 +31,9 @@ class Settings:
         self.asterisk_wss_port: int = int(os.environ.get("ASTERISK_WSS_PORT", "8089"))
         self.turn_realm: str = os.environ.get("TURN_REALM", self.sip_domain)
         self.turn_auth_secret: str = os.environ.get("TURN_AUTH_SECRET", "")
+        self.asterisk_ari_url: str = os.environ.get("ASTERISK_ARI_URL", "").rstrip("/")
+        self.asterisk_ari_user: str = os.environ.get("ASTERISK_ARI_USER", "")
+        self.asterisk_ari_pass: str = os.environ.get("ASTERISK_ARI_PASS", "")
         self.sip_seed_passwords: dict[str, str] = {
             acct: os.environ[f"SIP_PASS_{acct}"]
             for acct in ("1001", "1002", "1003")

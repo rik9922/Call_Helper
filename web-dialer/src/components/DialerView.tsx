@@ -16,7 +16,7 @@ import {
   Wifi,
 } from "lucide-react";
 import { api } from "@/lib/api";
-import type { RouteResolution, VirtualNumber } from "@/lib/types";
+import type { CdrRecord, RouteResolution, VirtualNumber } from "@/lib/types";
 import type { SipPhoneApi } from "@/lib/useSipPhone";
 
 interface DialerViewProps {
@@ -67,6 +67,7 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
   const [target, setTarget] = useState("");
   const [routePreview, setRoutePreview] = useState<RouteResolution | null>(null);
   const [routeLoading, setRouteLoading] = useState(false);
+  const [activeCdr, setActiveCdr] = useState<CdrRecord | null>(null);
   const [callError, setCallError] = useState<string | null>(null);
   const [switchingCli, setSwitchingCli] = useState(false);
 
@@ -90,6 +91,29 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
     }, 200);
     return () => window.clearTimeout(timer);
   }, [target, accountCode]);
+
+  // Poll live CDR for the active call ID so the banner flips immediately on IP -> Carrier auto-failover
+  useEffect(() => {
+    if (phone.callPhase === "IDLE" || !phone.callId) {
+      setActiveCdr(null);
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const rec = await api.getCdrByCallId(phone.callId);
+        if (!cancelled) setActiveCdr(rec);
+      } catch {
+        // CDR row may not be inserted during the first milliseconds of INVITE
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 800);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [phone.callPhase, phone.callId]);
 
   const handleDial = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -200,10 +224,18 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
               >
                 <span className="inline-flex items-center gap-1.5">
                   {isFreeIp ? <ShieldCheck className="w-4 h-4" /> : <Wifi className="w-4 h-4" />}
-                  {isFreeIp ? "Free IP / ENUM (₹0)" : "Mock Carrier Fallback (Sim)"}
+                  {isFreeIp
+                    ? routePreview.ip_online === false && routePreview.fallback_number
+                      ? `IP Offline → Carrier Fallback (${routePreview.fallback_number})`
+                      : "Free IP / ENUM (₹0)"
+                    : "Mock Carrier Fallback (Sim)"}
                 </span>
                 <span className="tabular-nums font-semibold">
-                  {isFreeIp ? "₹0.00/min" : `Sim ₹${routePreview.cost_per_min_inr.toFixed(2)}/min · ₹0 real`}
+                  {isFreeIp
+                    ? routePreview.ip_online === false && routePreview.fallback_number
+                      ? `Sim ₹${(routePreview.fallback_route?.cost_per_min_inr ?? 0.35).toFixed(2)}/min`
+                      : "₹0.00/min"
+                    : `Sim ₹${routePreview.cost_per_min_inr.toFixed(2)}/min · ₹0 real`}
                 </span>
               </div>
               {isRealUnroutedPstn && (
@@ -331,6 +363,31 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
             </div>
           ) : phone.callPhase === "ESTABLISHED" || phone.callPhase === "OUTGOING" ? (
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-5">
+              {activeCdr && (
+                <div
+                  data-testid="active-route-banner"
+                  className={`mb-4 px-3.5 py-2 rounded-xl border text-xs font-medium flex flex-wrap items-center justify-between gap-2 ${
+                    (activeCdr.final_route ?? activeCdr.route_decision) === "ROUTE_FAILOVER_CARRIER"
+                      ? "bg-amber-50 border-amber-300 text-amber-900"
+                      : (activeCdr.final_route ?? activeCdr.route_decision) === "ROUTE_FREE_IP"
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                      : "bg-amber-50 border-amber-200 text-amber-800"
+                  }`}
+                >
+                  <span>
+                    {(activeCdr.final_route ?? activeCdr.route_decision) === "ROUTE_FAILOVER_CARRIER"
+                      ? "IP Offline → Auto-Switched to Carrier"
+                      : (activeCdr.final_route ?? activeCdr.route_decision) === "ROUTE_FREE_IP"
+                      ? "Free IP ₹0"
+                      : "Mock Carrier Direct"}
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums">
+                    {(activeCdr.final_route ?? activeCdr.route_decision) === "ROUTE_FAILOVER_CARRIER"
+                      ? `${activeCdr.failover_reason ?? "FAILOVER"}${activeCdr.failover_ms != null ? ` · ${activeCdr.failover_ms} ms` : ""}`
+                      : `₹${activeCdr.cost_per_min_inr.toFixed(2)}/min`}
+                  </span>
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-4 mb-5">
                 <div>
                   <p className="text-xs text-slate-500">
