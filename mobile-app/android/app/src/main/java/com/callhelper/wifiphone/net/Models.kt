@@ -69,4 +69,5 @@ data class PhoneUiState(
     val lastEvent: String = "Idle",
     val stats: CallStatsSnapshot = CallStatsSnapshot(),
     val durationSec: Int = 0,
+    val fcmStatus: String = "Offline / LAN Mode",
 )

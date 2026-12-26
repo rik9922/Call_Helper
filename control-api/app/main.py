@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from app.config import get_settings
 from app.db import close_pool, get_conn, init_pool
+from app.fcm_push import dispatch_incoming_call_push
 from app.guest_links import (
     accept_guest_link,
     cleanup_expired_guest_links,
@@ -266,6 +267,21 @@ class GuestLinkCreateRequest(BaseModel):
 
 class GuestLinkAcceptRequest(BaseModel):
     host: str | None = Field(default=None, max_length=128)
+
+
+class PushTokenRegisterRequest(BaseModel):
+    account: str | None = Field(default=None, max_length=64)
+    device_id: str = Field(..., min_length=1, max_length=128)
+    fcm_token: str = Field(..., min_length=16, max_length=4096)
+    platform: Literal["android"] = "android"
+    app_version: str = Field(default="unknown", min_length=1, max_length=64)
+
+
+class PushIncomingCallRequest(BaseModel):
+    callee_account: str = Field(..., min_length=1, max_length=64)
+    call_id: str = Field(..., min_length=1, max_length=128)
+    caller_cli: str = Field(..., min_length=1, max_length=64)
+    ttl_seconds: int = Field(default=25, ge=5, le=60)
 
 
 # -------------------- Health --------------------
@@ -1113,3 +1129,86 @@ def api_complete_guest_link(
         "status": row["status"],
         "guest_sip_user": row["guest_sip_user"],
     }
+
+
+# -------------------- Phase 15: Device Push Tokens & Internal FCM Wake-Up --------------------
+
+
+@app.post("/api/v1/devices/push-token")
+def api_register_push_token(
+    payload: PushTokenRegisterRequest,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    if payload.account and payload.account.strip() != sub["account_code"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot register push token for another account",
+        )
+    device_id = payload.device_id.strip()
+    fcm_token = payload.fcm_token.strip()
+    with conn.transaction():
+        # Prevent stale token collisions across accounts on shared test devices
+        conn.execute(
+            """
+            UPDATE device_push_tokens
+            SET active = FALSE, updated_at = NOW()
+            WHERE fcm_token = %s AND account <> %s AND active = TRUE
+            """,
+            (fcm_token, sub["account_code"]),
+        )
+        row = conn.execute(
+            """
+            INSERT INTO device_push_tokens (
+                account, device_id, platform, fcm_token, app_version, active, updated_at
+            )
+            VALUES (%s, %s, %s, %s, %s, TRUE, NOW())
+            ON CONFLICT (account, device_id) DO UPDATE
+                SET fcm_token = EXCLUDED.fcm_token,
+                    platform = EXCLUDED.platform,
+                    app_version = EXCLUDED.app_version,
+                    active = TRUE,
+                    updated_at = NOW()
+            RETURNING id, account, device_id, platform, app_version, active, updated_at
+            """,
+            (sub["account_code"], device_id, payload.platform, fcm_token, payload.app_version.strip()),
+        ).fetchone()
+    return row
+
+
+@app.delete("/api/v1/devices/push-token/{device_id}")
+def api_delete_push_token(
+    device_id: str,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    with conn.transaction():
+        row = conn.execute(
+            """
+            DELETE FROM device_push_tokens
+            WHERE account = %s AND device_id = %s
+            RETURNING id, device_id
+            """,
+            (sub["account_code"], device_id.strip()),
+        ).fetchone()
+    return {
+        "deleted": row is not None,
+        "account": sub["account_code"],
+        "device_id": device_id.strip(),
+    }
+
+
+@app.post("/api/v1/push/incoming-call")
+def api_push_incoming_call(
+    payload: PushIncomingCallRequest,
+    _internal: None = Depends(require_internal_token),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    with conn.transaction():
+        return dispatch_incoming_call_push(
+            conn,
+            callee_account=payload.callee_account.strip(),
+            call_id=payload.call_id.strip(),
+            caller_cli=payload.caller_cli.strip(),
+            ttl_seconds=payload.ttl_seconds,
+        )

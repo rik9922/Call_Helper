@@ -56,6 +56,10 @@ class Settings:
         self.pstn_allowlist_csv: str = os.environ.get("PSTN_ALLOWLIST_CSV", "")
         self.pstn_max_call_seconds: int = max(15, int(os.environ.get("PSTN_MAX_CALL_SECONDS", "180") or "180"))
         self.pstn_daily_budget_minutes: int = max(0, int(os.environ.get("PSTN_DAILY_BUDGET_MINUTES", "15") or "15"))
+        # Phase 15 optional free Firebase Spark FCM data-only push wake-up (disabled | fcm)
+        self.push_provider: str = os.environ.get("PUSH_PROVIDER", "disabled").strip().lower()
+        self.firebase_service_account_path: str = os.environ.get("FIREBASE_SERVICE_ACCOUNT_PATH", "").strip()
+        self.push_wake_wait_seconds: int = max(0, min(15, int(os.environ.get("PUSH_WAKE_WAIT_SECONDS", "7") or "7")))
         self.sip_seed_passwords: dict[str, str] = {
             acct: os.environ[f"SIP_PASS_{acct}"]
             for acct in ("1001", "1002", "1003")

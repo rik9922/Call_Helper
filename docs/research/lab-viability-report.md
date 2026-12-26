@@ -434,3 +434,37 @@ Result: **No rule relaxation required.** Coturn 4.19 lets `allowed-peer-ip=${EXT
 
 - **Trunk OPTIONS qualify (live `real_sip`):** `real-pstn-trunk/sip:172.28.0.40:5060 Avail 1.387 ms`, `rtp_timeout=30` verified live.
 - **Note on real cellular SIM termination:** When an external SIP-to-PSTN carrier account (e.g., Twilio Elastic SIP Trunking or Plivo Zentrunk) is later entered in local gitignored `infra/.env`, the exact same `TRUNK_MODE=real_sip` code path, allowlist lock, `L(...)` cutoff, `rtp_timeout=30`, and daily budget circuit breaker activate automatically with zero code changes.
+
+---
+
+## 15. Phase 15: Deep-Doze Firebase Spark FCM Data-Only Wake-Up Benchmarks
+
+### 15.1 Architecture & Zero-Cost Compliance
+- **Firebase Project:** `call-helper-lab` on the **Spark (`$0/month`)** free plan (Google Analytics **OFF**, no billing/Blaze enabled).
+- **Transport:** **FCM HTTP v1** (`POST https://fcm.googleapis.com/v1/projects/call-helper-lab/messages:send`) with `android.priority = "HIGH"`, `ttl = "25s"`, and strictly **data-only** payload (`type=INCOMING_CALL`, `call_id`, `caller_cli`, `callee_account`, `expires_at` — **no `notification` block** so Android always invokes `CallHelperFirebaseMessagingService.onMessageReceived()` in Deep Doze).
+- **Offline / LAN Preservation:** Feature-flagged via `PUSH_PROVIDER=disabled|fcm` (`disabled` default in `.env.example`), and Gradle applies `com.google.gms.google-services` only when local gitignored `google-services.json` exists.
+- **Secrets Hygiene:** `google-services.json`, `*firebase-adminsdk*.json`, and `infra/secrets/*.json` are gitignored (`mode 0600` on service account JSON). Android `SecureSessionStore` wraps the saved JWT with an `AndroidKeyStore` AES-256-GCM key and is excluded from cloud backup/device transfer.
+- **Security Hardening:** `CallHelperFirebaseMessagingService` and `CallForegroundService` both remain `android:exported="false"`. `POST /api/v1/devices/push-token` and `DELETE /api/v1/devices/push-token/{device_id}` require JWT ownership matching the account; `POST /api/v1/push/incoming-call` requires `X-Internal-Token` and returns HTTP `404` through the Next.js proxy.
+
+### 15.2 Live Deep-Doze Hardware Proof (`mobile-app/scripts/test-phase15-fcm-deep-doze.mjs`)
+
+| Metric | Measured Value |
+| --- | --- |
+| Device / OS / SIM State | `22021211RI` (POCO F4 5G), Android `14` (SDK `34`), **`ABSENT,ABSENT`** (SIM-less) |
+| APK Build (`./gradlew lintDebug assembleDebug`) | **`BUILD SUCCESSFUL`** (`FCM_CONFIGURED = true`, `0` errors, `0` `ExportedService` / `InsecureBaseConfiguration` / `Wakelock` / `WakelockTimeout`) |
+| Registered FCM Token | `active = true`, `tok_len = 142`, `app = 0.15.0-lab` *(raw token never logged)* |
+| Pre-Call State (`1002` offline) | `CallForegroundService` stopped, zero `1002` PJSIP contact in Asterisk, **`deep=IDLE`**, **`mWakefulness=Dozing`** |
+| `DIAL_CLICK` → `CallHelperFCM: INCOMING_CALL` | **`4,831 ms`** *(includes Mac Chromium ICE gather + Google FCM cloud round-trip)* |
+| `FCM wake` → `SIP REG -> REGISTERED` | **`767 ms`** |
+| `FCM wake` → `INCOMING INVITE` | **`1,298 ms`** *(Asterisk 1 s `push_wakeup` poll loop)* |
+| Android Core-Telecom Registration | **PASS** — `PhoneAccount: ComponentInfo{com.callhelper.wifiphone/com.callhelper.wifiphone}` (`isCoreTelecomAccount=true`, `SelfManaged`) |
+| Mac (`1001`) WebRTC Telemetry | `ice=connected`, `codec=audio/opus`, `rtt=0 ms`, `jitter=2 ms`, **`loss=0%`**, `tx=300 (+250)`, `rx=267 (+240)` |
+| Android (`1002`) `RTCStats` | `ice=connected`, `codec=audio/opus`, `tx=266`, `rx=293`, **`rtt=10.0 ms`** |
+| PostgreSQL CDR Row | **`192 \| 1001 \| 1002 \| ROUTE_FREE_IP \| ROUTE_FREE_IP \| NULL \| ANSWERED \| 6 \| 0.0000`** |
+| Secret & Token Leak Audit | `INTERNAL_API_TOKEN_LEAK_HITS=0`, `FCM_TOKEN_LEAK_HITS=0` |
+
+### 15.3 Bugs Caught & Operational Notes
+- **Asterisk 22 `JSON_DECODE()` boolean quirk:** `JSON_DECODE()` returns JSON `true` as `"1"` rather than `"true"`. Updated `extensions.conf` to accept `("${HAS_PUSH_TOKEN}" = "1" | "${HAS_PUSH_TOKEN}" = "true")`.
+- **Android `androidx.fragment` lint check:** `firebase-messaging` transitively pulled an older `androidx.fragment` (< 1.3.0), triggering `InvalidFragmentVersionForActivityResult`. Fixed cleanly by pinning `androidx.fragment:fragment-ktx:1.8.6`.
+- **Tailscale VPN + Strict Private DNS (`dns.adguard.com`):** On the test POCO F4 5G, combining Tailscale (`tun1` MagicDNS `100.100.100.100`) with Private DNS set to `hostname: dns.adguard.com` produced `PrivateDnsBroken`, causing `FirebaseInstallationsException: SERVICE_NOT_AVAILABLE`. Switching `private_dns_mode` to `opportunistic` restored DNS immediately (`firebaseinstallations.googleapis.com` `54.6 ms`, `0%` loss); the test script automatically restores `hostname: dns.adguard.com` in `finally`.
+- **MIUI/HyperOS background guidance:** The app's **Background Ring Status** card surfaces `POST_NOTIFICATIONS`, `USE_FULL_SCREEN_INTENT`, and battery optimization status with direct Settings deep links plus a Xiaomi/POCO Autostart & "No restrictions" hint.

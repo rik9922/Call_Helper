@@ -197,4 +197,26 @@ class ControlApiClient(private var serverHost: String) {
             )
         }
     }
+
+    fun registerPushToken(deviceId: String, fcmToken: String, appVersion: String) {
+        val body = JSONObject()
+            .put("device_id", deviceId.trim())
+            .put("fcm_token", fcmToken.trim())
+            .put("platform", "android")
+            .put("app_version", appVersion)
+            .toString()
+            .toRequestBody(jsonType)
+        http.newCall(reqBuilder("/api/v1/devices/push-token").post(body).build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Push token register failed (${resp.code})")
+            }
+        }
+    }
+
+    fun deletePushToken(deviceId: String) {
+        val dEnc = URLEncoder.encode(deviceId.trim(), "UTF-8")
+        http.newCall(reqBuilder("/api/v1/devices/push-token/$dEnc").delete().build()).execute().use { _ ->
+            // Best-effort cleanup on logout
+        }
+    }
 }

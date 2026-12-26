@@ -56,3 +56,10 @@ ios/build/
 infra/data/
 *.db
 *.sqlite3
+
+# Firebase Spark FCM secrets (never commit)
+google-services.json
+**/google-services.json
+*firebase-adminsdk*.json
+**/*firebase-adminsdk*.json
+infra/secrets/*.json

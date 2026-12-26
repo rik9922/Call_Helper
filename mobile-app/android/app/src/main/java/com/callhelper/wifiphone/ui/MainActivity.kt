@@ -1,14 +1,20 @@
 package com.callhelper.wifiphone.ui
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.callhelper.wifiphone.BuildConfig
 import com.callhelper.wifiphone.net.ControlApiClient
@@ -89,6 +95,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (BuildConfig.DEBUG && intent?.getStringExtra("debug_action") == "stop_service") {
+            stopService(Intent(this, CallForegroundService::class.java))
+            finish()
+            return
+        }
         val perms = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -102,25 +113,7 @@ class MainActivity : ComponentActivity() {
         bindService(svcIntent, connection, Context.BIND_AUTO_CREATE)
 
         if (BuildConfig.DEBUG) {
-            val dbgHost = intent?.getStringExtra("debug_ed25519_host")?.trim().orEmpty()
-            val dbgAcct = intent?.getStringExtra("debug_ed25519_acct")?.trim().orEmpty()
-            if (dbgHost.isNotBlank() && dbgAcct.isNotBlank()) {
-                lifecycleScope.launch(Dispatchers.IO) {
-                    runCatching {
-                        val api = ControlApiClient(dbgHost)
-                        val pubB64 = KeystoreEd25519.publicKeyBase64(this@MainActivity)
-                        val fp = KeystoreEd25519.sha256Fingerprint(this@MainActivity)
-                        api.registerEd25519(dbgAcct, "Android Ed25519 Probe", pubB64)
-                        val nonce = api.ed25519Challenge(dbgAcct)
-                        val sig = KeystoreEd25519.signNonceBase64(this@MainActivity, nonce)
-                        val sub = api.ed25519Verify(dbgAcct, nonce, sig)
-                        val creds = api.getSipCredentials()
-                        Log.i("CallHelperEd25519", "ED25519_E2E_PASS acct=${sub.accountCode} sha256=$fp sip=${creds.sipUsername}")
-                    }.onFailure { err ->
-                        Log.e("CallHelperEd25519", "ED25519_E2E_FAIL ${err.message}", err)
-                    }
-                }
-            }
+            handleDebugIntent(intent)
         }
 
         setContent {
@@ -138,6 +131,62 @@ class MainActivity : ComponentActivity() {
                     } else {
                         CallHelperScreen(svc)
                     }
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (BuildConfig.DEBUG) {
+            handleDebugIntent(intent)
+        }
+    }
+
+    private fun handleDebugIntent(intent: Intent?) {
+        when (intent?.getStringExtra("debug_action")) {
+            "auto_login" -> {
+                val h = intent.getStringExtra("server_host")?.trim().orEmpty()
+                val a = intent.getStringExtra("account")?.trim().orEmpty()
+                val p = intent.getStringExtra("password").orEmpty()
+                if (h.isNotBlank() && a.isNotBlank() && p.isNotBlank()) {
+                    startForegroundService(Intent(this, CallForegroundService::class.java).apply {
+                        action = CallForegroundService.ACTION_AUTO_LOGIN
+                        putExtra("server_host", h)
+                        putExtra("account", a)
+                        putExtra("password", p)
+                    })
+                }
+            }
+            "stop_service" -> {
+                if (bound) {
+                    unbindService(connection)
+                    bound = false
+                }
+                stopService(Intent(this, CallForegroundService::class.java))
+                finish()
+            }
+            "answer" -> startForegroundService(Intent(this, CallForegroundService::class.java).apply {
+                action = CallForegroundService.ACTION_ANSWER
+            })
+        }
+        val dbgHost = intent?.getStringExtra("debug_ed25519_host")?.trim().orEmpty()
+        val dbgAcct = intent?.getStringExtra("debug_ed25519_acct")?.trim().orEmpty()
+        if (dbgHost.isNotBlank() && dbgAcct.isNotBlank()) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val api = ControlApiClient(dbgHost)
+                    val pubB64 = KeystoreEd25519.publicKeyBase64(this@MainActivity)
+                    val fp = KeystoreEd25519.sha256Fingerprint(this@MainActivity)
+                    api.registerEd25519(dbgAcct, "Android Ed25519 Probe", pubB64)
+                    val nonce = api.ed25519Challenge(dbgAcct)
+                    val sig = KeystoreEd25519.signNonceBase64(this@MainActivity, nonce)
+                    val sub = api.ed25519Verify(dbgAcct, nonce, sig)
+                    val creds = api.getSipCredentials()
+                    Log.i("CallHelperEd25519", "ED25519_E2E_PASS acct=${sub.accountCode} sha256=$fp sip=${creds.sipUsername}")
+                }.onFailure { err ->
+                    Log.e("CallHelperEd25519", "ED25519_E2E_FAIL ${err.message}", err)
                 }
             }
         }
@@ -462,8 +511,80 @@ private fun DialerView(service: CallForegroundService, state: PhoneUiState) {
             }
         }
 
+        // Phase 15: Background Ring Status Diagnostic Card
+        BackgroundRingStatusCard(fcmStatus = state.fcmStatus)
+
         OutlinedButton(onClick = { service.logout() }, modifier = Modifier.fillMaxWidth()) {
             Text("Sign Out")
+        }
+    }
+}
+
+@Composable
+private fun BackgroundRingStatusCard(fcmStatus: String) {
+    val context = LocalContext.current
+    val notifGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    } else {
+        true
+    }
+    val fsiGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.canUseFullScreenIntent()
+    } else {
+        true
+    }
+    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    val batteryUnrestricted = pm.isIgnoringBatteryOptimizations(context.packageName)
+
+    Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
+        Column(modifier = Modifier.padding(16.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("BACKGROUND RING STATUS", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
+            Text("Push Engine: $fcmStatus", fontSize = 12.sp, color = Color(0xFF0F172A))
+            Text(
+                "POST_NOTIFICATIONS: ${if (notifGranted) "Granted" else "Missing"}",
+                fontSize = 12.sp,
+                color = if (notifGranted) Color(0xFF065F46) else Color(0xFFB45309),
+            )
+            Text(
+                "USE_FULL_SCREEN_INTENT: ${if (fsiGranted) "Granted" else "Missing"}",
+                fontSize = 12.sp,
+                color = if (fsiGranted) Color(0xFF065F46) else Color(0xFFB45309),
+            )
+            Text(
+                "Battery Optimization: ${if (batteryUnrestricted) "Unrestricted" else "Restricted (may delay Doze wake)"}",
+                fontSize = 12.sp,
+                color = if (batteryUnrestricted) Color(0xFF065F46) else Color(0xFFB45309),
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !fsiGranted) {
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                                    data = Uri.parse("package:${context.packageName}")
+                                }
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Enable Full-Screen Ring Permission") }
+            }
+            if (!batteryUnrestricted) {
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Open Battery Optimization Settings") }
+            }
+            Text(
+                "Xiaomi/POCO MIUI/HyperOS hint: enable Autostart and set Battery saver → No restrictions in App Info to prevent OEM background killers from delaying FCM wake-up.",
+                fontSize = 11.sp,
+                color = Color(0xFF64748B),
+            )
         }
     }
 }

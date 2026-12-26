@@ -231,6 +231,8 @@ def resolve_route(
     fallback_dial_target = ""
     fallback_sip_target = ""
     fallback_route: dict[str, Any] | None = None
+    has_push_token = False
+    push_wake_wait_seconds = 0
     primary_route: dict[str, Any]
     reachability: dict[str, Any]
 
@@ -295,6 +297,19 @@ def resolve_route(
                         "cost_per_min_inr": float(carrier_rate),
                     }
             reachability = _probe_pjsip_reachability(local_user)
+            if settings.push_provider == "fcm":
+                tok_row = conn.execute(
+                    """
+                    SELECT EXISTS(
+                        SELECT 1 FROM device_push_tokens
+                        WHERE account = %s AND active = TRUE
+                    ) AS has_tok
+                    """,
+                    (sub_lookup_user,),
+                ).fetchone()
+                if tok_row and tok_row["has_tok"]:
+                    has_push_token = True
+                    push_wake_wait_seconds = settings.push_wake_wait_seconds
         else:
             reachability = {"online": True, "state": "peered_voip", "source": "private_enum"}
     else:
@@ -478,6 +493,8 @@ def resolve_route(
         "reachability": reachability,
         "ip_online": bool(reachability["online"]) if reachability["online"] is not None else None,
         "trunk_mode": settings.trunk_mode,
+        "has_push_token": has_push_token,
+        "push_wake_wait_seconds": push_wake_wait_seconds,
         "max_call_seconds": (
             settings.pstn_max_call_seconds
             if (decision == "ROUTE_REAL_PSTN" or (fallback_route and fallback_route.get("real_pstn")))

@@ -23,12 +23,14 @@ import com.callhelper.wifiphone.net.CallPhase
 import com.callhelper.wifiphone.net.ControlApiClient
 import com.callhelper.wifiphone.net.KeystoreEd25519
 import com.callhelper.wifiphone.net.PhoneUiState
+import com.callhelper.wifiphone.net.SecureSessionStore
 import com.callhelper.wifiphone.net.SipCredentials
 import com.callhelper.wifiphone.net.SubscriberInfo
 import com.callhelper.wifiphone.sip.SipWssClient
 import com.callhelper.wifiphone.ui.IncomingCallActivity
 import com.callhelper.wifiphone.ui.MainActivity
 import com.callhelper.wifiphone.webrtc.WebRtcAudioEngine
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,6 +69,7 @@ class CallForegroundService : Service(), SipWssClient.Listener {
     private var currentCreds: SipCredentials? = null
     private var incomingCallId: String? = null
     private var incomingOfferSdp: String? = null
+    private var pendingWakeCallId: String? = null
     @Volatile
     private var isAnswering: Boolean = false
     private var statsJob: Job? = null
@@ -81,7 +84,12 @@ class CallForegroundService : Service(), SipWssClient.Listener {
             .getString("server_host", "")
             .orEmpty()
         apiClient = ControlApiClient(savedHost)
-        _uiState.update { it.copy(serverHost = savedHost) }
+        _uiState.update {
+            it.copy(
+                serverHost = savedHost,
+                fcmStatus = if (BuildConfig.FCM_CONFIGURED) "FCM Spark Configured" else "Offline / LAN Mode (no google-services.json)",
+            )
+        }
         webrtc = WebRtcAudioEngine(this)
         telecom = CallTelecomManager(this)
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -110,6 +118,12 @@ class CallForegroundService : Service(), SipWssClient.Listener {
             ACTION_ANSWER -> answerIncoming()
             ACTION_DECLINE -> declineIncoming()
             ACTION_HANGUP -> hangupCall()
+            ACTION_FCM_WAKEUP -> {
+                val wakeCallId = intent.getStringExtra(EXTRA_WAKEUP_CALL_ID).orEmpty()
+                val wakeCaller = intent.getStringExtra(EXTRA_WAKEUP_CALLER).orEmpty().ifBlank { "Unknown" }
+                val wakeExpiresAtMs = intent.getLongExtra(EXTRA_WAKEUP_EXPIRES_AT_MS, System.currentTimeMillis() + 25_000L)
+                handleFcmWakeup(wakeCallId, wakeCaller, wakeExpiresAtMs)
+            }
             ACTION_AUTO_LOGIN -> {
                 if (!BuildConfig.DEBUG) {
                     Log.w(TAG, "Ignoring ACTION_AUTO_LOGIN in non-debug build")
@@ -158,11 +172,14 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         _uiState.update { it.copy(serverHost = host) }
     }
 
-    private suspend fun finishConnectAfterAuth(host: String, sub: SubscriberInfo) {
+    private suspend fun finishConnectAfterAuth(host: String, sub: SubscriberInfo, authMethod: String = "password") {
         getSharedPreferences("callhelper_prefs", Context.MODE_PRIVATE)
             .edit()
             .putString("server_host", host.trim())
             .apply()
+        apiClient.jwtToken?.let { jwt ->
+            SecureSessionStore.saveSession(this, host, sub.accountCode, authMethod, jwt)
+        }
         val (activeCli, nums) = apiClient.getNumbers()
         val creds = apiClient.getSipCredentials()
         currentCreds = creds
@@ -178,12 +195,108 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         }
         sipClient?.disconnect()
         sipClient = SipWssClient(creds, this).also { it.connect() }
+        syncPushTokenAsync()
+    }
+
+    private fun syncPushTokenAsync() {
+        val deviceId = SecureSessionStore.getOrCreateDeviceId(this)
+        val cached = SecureSessionStore.getFcmToken(this)
+        if (!BuildConfig.FCM_CONFIGURED) {
+            if (!cached.isNullOrBlank()) {
+                serviceScope.launch {
+                    runCatching { apiClient.registerPushToken(deviceId, cached, BuildConfig.VERSION_NAME) }
+                }
+            }
+            _uiState.update { it.copy(fcmStatus = "Offline / LAN Mode (no google-services.json)") }
+            return
+        }
+        runCatching {
+            FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+                if (!task.isSuccessful) {
+                    _uiState.update { it.copy(fcmStatus = "FCM token fetch failed") }
+                    return@addOnCompleteListener
+                }
+                val token = task.result?.takeIf { it.isNotBlank() } ?: return@addOnCompleteListener
+                SecureSessionStore.saveFcmToken(this, token)
+                serviceScope.launch {
+                    runCatching {
+                        apiClient.registerPushToken(deviceId, token, BuildConfig.VERSION_NAME)
+                        _uiState.update { it.copy(fcmStatus = "FCM Spark Active · Token Registered") }
+                    }.onFailure { err ->
+                        Log.w(TAG, "Push token upload failed: ${err.message}")
+                        _uiState.update { it.copy(fcmStatus = "FCM upload error") }
+                    }
+                }
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "FirebaseMessaging unavailable: ${err.message}")
+            _uiState.update { it.copy(fcmStatus = "Offline / LAN Mode") }
+        }
+    }
+
+    private fun handleFcmWakeup(wakeCallId: String, wakeCaller: String, expiresAtMs: Long) {
+        if (System.currentTimeMillis() > expiresAtMs) {
+            Log.i(TAG, "Ignoring expired FCM wakeup callId=$wakeCallId")
+            return
+        }
+        if (pendingWakeCallId == wakeCallId && _uiState.value.callPhase != CallPhase.IDLE) {
+            Log.d(TAG, "Duplicate FCM wakeup ignored callId=$wakeCallId")
+            return
+        }
+        pendingWakeCallId = wakeCallId
+        if (!wakeLock.isHeld) wakeLock.acquire(25_000L)
+        wifiLock?.acquire()
+        if (_uiState.value.callPhase == CallPhase.IDLE) {
+            _uiState.update {
+                it.copy(
+                    callPhase = CallPhase.INCOMING,
+                    remoteParty = wakeCaller,
+                    lastEvent = "FCM Wake-Up from $wakeCaller",
+                )
+            }
+            showFullScreenIncomingNotification(wakeCaller)
+            playRingtone()
+            telecom.registerIncomingCall(
+                callerDisplay = wakeCaller,
+                callerAddress = wakeCaller,
+                onAnswer = { answerIncoming() },
+                onDisconnect = { declineIncoming() },
+            )
+        }
+        // Restore saved session and reconnect SIP/WSS so Asterisk's INVITE bridges cleanly
+        serviceScope.launch {
+            runCatching {
+                val session = SecureSessionStore.loadSession(this@CallForegroundService)
+                    ?: throw IllegalStateException("No saved session for FCM wakeup")
+                apiClient.setHost(session.serverHost)
+                apiClient.jwtToken = session.jwtToken
+                val creds = runCatching { apiClient.getSipCredentials() }.getOrElse {
+                    if (session.authMethod == "ed25519") {
+                        val nonce = apiClient.ed25519Challenge(session.accountCode)
+                        val sig = KeystoreEd25519.signNonceBase64(this@CallForegroundService, nonce)
+                        val sub = apiClient.ed25519Verify(session.accountCode, nonce, sig)
+                        apiClient.jwtToken?.let { jwt ->
+                            SecureSessionStore.saveSession(this@CallForegroundService, session.serverHost, sub.accountCode, "ed25519", jwt)
+                        }
+                        apiClient.getSipCredentials()
+                    } else {
+                        throw it
+                    }
+                }
+                currentCreds = creds
+                sipClient?.disconnect()
+                sipClient = SipWssClient(creds, this@CallForegroundService).also { it.connect() }
+                Log.i(TAG, "FCM wakeup reconnecting SIP/WSS for acct=${session.accountCode}")
+            }.onFailure { err ->
+                Log.e(TAG, "FCM wakeup reconnect failed: ${err.message}")
+            }
+        }
     }
 
     suspend fun loginAndConnect(host: String, identifier: String, password: String) {
         apiClient.setHost(host)
         val sub = apiClient.login(identifier, password)
-        finishConnectAfterAuth(host, sub)
+        finishConnectAfterAuth(host, sub, "password")
     }
 
     suspend fun loginWithEd25519(host: String, identifier: String) {
@@ -191,14 +304,14 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         val nonce = apiClient.ed25519Challenge(identifier)
         val sig = KeystoreEd25519.signNonceBase64(this, nonce)
         val sub = apiClient.ed25519Verify(identifier, nonce, sig)
-        finishConnectAfterAuth(host, sub)
+        finishConnectAfterAuth(host, sub, "ed25519")
     }
 
     suspend fun registerWithEd25519(host: String, accountCode: String, displayName: String) {
         apiClient.setHost(host)
         val pubB64 = KeystoreEd25519.publicKeyBase64(this)
         val sub = apiClient.registerEd25519(accountCode, displayName, pubB64)
-        finishConnectAfterAuth(host, sub)
+        finishConnectAfterAuth(host, sub, "ed25519")
     }
 
     suspend fun switchCli(numberId: String) {
@@ -286,12 +399,28 @@ class CallForegroundService : Service(), SipWssClient.Listener {
     }
 
     fun logout() {
+        val deviceId = SecureSessionStore.getOrCreateDeviceId(this)
+        val tokenCopy = apiClient.jwtToken
+        val hostCopy = _uiState.value.serverHost
+        if (!tokenCopy.isNullOrBlank() && hostCopy.isNotBlank()) {
+            serviceScope.launch {
+                runCatching {
+                    ControlApiClient(hostCopy).apply { jwtToken = tokenCopy }.deletePushToken(deviceId)
+                }
+            }
+        }
+        SecureSessionStore.clearSession(this)
         hangupCall()
         sipClient?.disconnect()
         sipClient = null
         currentCreds = null
         apiClient.jwtToken = null
-        _uiState.update { PhoneUiState(serverHost = it.serverHost) }
+        _uiState.update {
+            PhoneUiState(
+                serverHost = it.serverHost,
+                fcmStatus = if (BuildConfig.FCM_CONFIGURED) "FCM Spark Configured" else "Offline / LAN Mode (no google-services.json)",
+            )
+        }
         startFgNotification("Signed out")
     }
 
@@ -309,6 +438,8 @@ class CallForegroundService : Service(), SipWssClient.Listener {
             return
         }
         Log.i(TAG, "INCOMING INVITE callId=$callId from=$fromParty")
+        val alreadyWakingUi = pendingWakeCallId != null
+        pendingWakeCallId = null
         incomingCallId = callId
         incomingOfferSdp = sdpOffer
         isAnswering = false
@@ -318,6 +449,10 @@ class CallForegroundService : Service(), SipWssClient.Listener {
                 remoteParty = fromParty,
                 lastEvent = "Incoming call from $fromParty",
             )
+        }
+        if (alreadyWakingUi) {
+            // FCM wakeup already posted CallStyle notification, ringtone & Core-Telecom call.
+            return
         }
         // Hold a timed PARTIAL_WAKE_LOCK while Notification.CallStyle + fullScreenIntent wakes the screen
         if (!wakeLock.isHeld) wakeLock.acquire(30_000L)
@@ -380,6 +515,7 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         statsJob = null
         incomingCallId = null
         incomingOfferSdp = null
+        pendingWakeCallId = null
         isAnswering = false
         webrtc.close()
         if (wakeLock.isHeld) wakeLock.release()
@@ -472,5 +608,9 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         const val ACTION_DECLINE = "com.callhelper.wifiphone.ACTION_DECLINE"
         const val ACTION_HANGUP = "com.callhelper.wifiphone.ACTION_HANGUP"
         const val ACTION_AUTO_LOGIN = "com.callhelper.wifiphone.ACTION_AUTO_LOGIN"
+        const val ACTION_FCM_WAKEUP = "com.callhelper.wifiphone.ACTION_FCM_WAKEUP"
+        const val EXTRA_WAKEUP_CALL_ID = "wakeup_call_id"
+        const val EXTRA_WAKEUP_CALLER = "wakeup_caller"
+        const val EXTRA_WAKEUP_EXPIRES_AT_MS = "wakeup_expires_at_ms"
     }
 }

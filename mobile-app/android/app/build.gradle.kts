@@ -3,6 +3,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Conditionally apply Google Services only when local gitignored google-services.json exists
+val hasGoogleServices = file("google-services.json").exists()
+if (hasGoogleServices) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 // Copy local mkcert root CA at build time if missing (kept gitignored)
 val copyMkcertCa = tasks.register("copyMkcertCa") {
     val dest = file("src/main/res/raw/callhelper_root_ca.pem")
@@ -37,7 +43,8 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = 1
-        versionName = "0.10.0-lab"
+        versionName = "0.15.0-lab"
+        buildConfigField("boolean", "FCM_CONFIGURED", hasGoogleServices.toString())
     }
 
     buildTypes {
@@ -77,6 +84,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
+    // Ensure Fragment >= 1.3.0 (required by ActivityResult APIs; firebase-messaging pulls an older transitive version)
+    implementation("androidx.fragment:fragment-ktx:1.8.6")
 
     // Jetpack Core-Telecom for native Android VoIP & lock-screen call registration
     implementation("androidx.core:core-telecom:1.1.0")
@@ -90,6 +99,7 @@ dependencies {
     // Kotlin Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
 
-    // Note: Firebase Spark FCM data-only wake-up is kept as a zero-dependency hook interface
-    // so the ₹0 local lab APK builds cleanly without google-services.json.
+    // Free Firebase Spark FCM data-only wake-up (plugin applied only when google-services.json exists)
+    implementation(platform("com.google.firebase:firebase-bom:33.10.0"))
+    implementation("com.google.firebase:firebase-messaging")
 }
