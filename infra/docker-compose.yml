@@ -69,6 +69,7 @@ services:
       dockerfile: Dockerfile
     platform: linux/arm64
     container_name: callhelper-asterisk-core
+    hostname: asterisk-core
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/opt/callhelper/entrypoint.sh"]
     environment:
@@ -106,6 +107,7 @@ services:
       - ./asterisk-core/config/extensions.conf:/etc/asterisk/extensions.conf:ro
       - ./asterisk-core/config/http.conf:/etc/asterisk/http.conf:ro
       - ./asterisk-core/config/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./asterisk-core/config/codecs.conf:/etc/asterisk/codecs.conf:ro
       - ./asterisk-core/config/logger.conf:/etc/asterisk/logger.conf:ro
       - ./certs:/etc/asterisk/certs:ro
     networks:
@@ -121,6 +123,7 @@ services:
     image: andrius/asterisk:22.12.0_debian-trixie
     platform: linux/arm64
     container_name: callhelper-peer-voip
+    hostname: asterisk-peer-voip
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/opt/callhelper/entrypoint.sh"]
     ports:
@@ -132,6 +135,7 @@ services:
       - ./asterisk-peer-voip/config/extensions.conf:/etc/asterisk/extensions.conf:ro
       - ./asterisk-peer-voip/config/modules.conf:/etc/asterisk/modules.conf:ro
       - ./asterisk-peer-voip/config/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./asterisk-peer-voip/config/codecs.conf:/etc/asterisk/codecs.conf:ro
       - ./asterisk-peer-voip/config/logger.conf:/etc/asterisk/logger.conf:ro
     networks:
       callnet:
@@ -146,6 +150,7 @@ services:
     image: andrius/asterisk:22.12.0_debian-trixie
     platform: linux/arm64
     container_name: callhelper-mock-carrier
+    hostname: asterisk-mock-carrier
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/opt/callhelper/entrypoint.sh"]
     environment:
@@ -161,6 +166,7 @@ services:
       - ./asterisk-mock-carrier/config/extensions.conf:/etc/asterisk/extensions.conf:ro
       - ./asterisk-mock-carrier/config/modules.conf:/etc/asterisk/modules.conf:ro
       - ./asterisk-mock-carrier/config/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./asterisk-mock-carrier/config/codecs.conf:/etc/asterisk/codecs.conf:ro
       - ./asterisk-mock-carrier/config/logger.conf:/etc/asterisk/logger.conf:ro
     networks:
       callnet:

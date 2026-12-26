@@ -47,6 +47,8 @@ force_rport=yes
 rewrite_contact=yes
 trust_id_inbound=yes
 send_pai=yes
+tos_audio=ef
+cos_audio=5
 max_audio_streams=1
 max_video_streams=0
 
@@ -61,6 +63,8 @@ force_rport=yes
 rewrite_contact=no
 trust_id_inbound=yes
 send_pai=yes
+tos_audio=ef
+cos_audio=5
 
 [user-aor](!)
 type=aor
@@ -135,6 +139,8 @@ trust_id_inbound=yes
 trust_id_outbound=yes
 send_pai=yes
 send_rpid=yes
+tos_audio=ef
+cos_audio=5
 
 [kamailio-trunk-opus]
 type=endpoint
@@ -151,6 +157,8 @@ trust_id_inbound=yes
 trust_id_outbound=yes
 send_pai=yes
 send_rpid=yes
+tos_audio=ef
+cos_audio=5
 
 ; ---------------- Peered VoIP Trunks (via Kamailio -> asterisk-peer-voip) ----------------
 [peer-voip-trunk]
@@ -167,6 +175,8 @@ force_rport=yes
 trust_id_inbound=yes
 trust_id_outbound=yes
 send_pai=yes
+tos_audio=ef
+cos_audio=5
 
 [peer-voip-trunk-opus]
 type=endpoint
@@ -182,3 +192,5 @@ force_rport=yes
 trust_id_inbound=yes
 trust_id_outbound=yes
 send_pai=yes
+tos_audio=ef
+cos_audio=5

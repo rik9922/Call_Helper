@@ -95,8 +95,11 @@ export interface WebRtcTelemetry {
   connectionState: RTCPeerConnectionState | "none";
   iceGatheringState: RTCIceGatheringState | "none";
   candidatePairType: string;
+  localCandidate: string;
+  remoteCandidate: string;
   codec: string;
   rttMs: number | null;
+  jitterMs: number | null;
   packetLossPct: number | null;
   bytesSent: number;
   bytesReceived: number;
@@ -112,8 +115,11 @@ export const EMPTY_TELEMETRY: WebRtcTelemetry = {
   connectionState: "none",
   iceGatheringState: "none",
   candidatePairType: "-",
+  localCandidate: "-",
+  remoteCandidate: "-",
   codec: "-",
   rttMs: null,
+  jitterMs: null,
   packetLossPct: null,
   bytesSent: 0,
   bytesReceived: 0,

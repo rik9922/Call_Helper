@@ -193,3 +193,88 @@ Measured directly with real **DTLS-SRTP encrypted Opus** audio (`aiortc 1.18.0` 
 - **Console / page errors:** **`0`** (including inline SVG data-URI favicon + `/favicon.ico` `204`).
 - **Baseline git tag:** `v0.4.5-hardened-lab` (`06cfa6d`) locked after fixing parallel-forked `billsec = 0` via `DIALEDTIME` / `ANSWEREDTIME` in `extensions.conf` (CDR #53: `1004 → 1001`, `ANSWERED`, `duration_sec = 7`, `billsec = 4`, `₹0.0000`).
 
+---
+
+## 9. Phase 5B: Real SIM-less Android Hardware Benchmarks
+
+Executed via `web-dialer/scripts/android-real-device-call-test.mjs` controlling **Desktop Chromium on Mac (`1001`)** + **real Chrome `159.0.8154.112` on USB-connected Android handset (`1002`)** over CDP (`:9222`).
+
+### 9.1 Hardware & Network Profile
+
+| Property | Measured Value |
+| --- | --- |
+| Device Model | `22021211RI` (POCO F4 5G / `munch_in`) |
+| OS / SDK | Android `14` (SDK `34`) |
+| SIM State (`gsm.sim.state`) | **`ABSENT,ABSENT`** (genuinely SIM-less) |
+| Android Wi-Fi IP (`wlan0`) | `192.168.1.42/24` *(Mac `en0`: `192.168.1.38/24`)* |
+| ICMP Wi-Fi Ping (3 pkts) | `0%` loss, `min/avg/max = 27.4 / 126.3 / 312.8 ms` *(power-save spike on seq 3)* |
+| Offline LAN UI (`https://192.168.1.38:8765/`) | **PASS** — loaded directly over shared Wi-Fi (`peer_id=d15ab98727240162`) |
+
+### 9.2 Live Cross-Call Telemetry (`audio/opus`, real `wlan0` UDP candidates)
+
+Clean rerun (`web-dialer/scripts/android-real-device-call-test.mjs`, exit `0`, **`0%` packet loss across all 4 tests**):
+
+| Test | Endpoint | ICE State | Local Candidate | RTT | Jitter | Loss | TX / RX Pkts (Delta) | CDR Row |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Test 1** (`1001 → 1002`) | Mac (`1001`) | `connected` | `prflx:172.28.0.0:52783` | `1 ms` | `14 ms` | **`0%`** | `400 (+250)` / `291 (+250)` | `#58` `ROUTE_FREE_IP`, `ANSWERED`, `dur=11`, `billsec=8`, `₹0.0000` |
+| **Test 1** (`1001 → 1002`) | **Android (`1002`)** | `connected` | `host:192.168.1.42:44265` | `293 ms`* | `11 ms` | **`0%`** | `293 (+250)` / `294 (+251)` | *(same call)* |
+| **Test 2** (`1002 → +919800000001`) | **Android (`1002`)** | `connected` | `host:192.168.1.42:42854` | **`9 ms`** | `11 ms` | **`0%`** | `246 (+199)` / `228 (+197)` | `#59` `ROUTE_FREE_IP`, `ANSWERED`, `dur=5`, `billsec=5`, `₹0.0000` |
+| **Test 3** (`1002 → +919999000001`, CLI=`1002`) | **Android (`1002`)** | `connected` | `host:192.168.1.42:37297` | **`26 ms`** | `10 ms` | **`0%`** | `192 (+150)` / `165 (+150)` | `#60` `ROUTE_MOCK_CARRIER`, `ANSWERED`, `dur=6`, `billsec=6`, `₹0.3500/min` (`₹0.0350` est.) |
+
+*\*Power-save RTT spike also seen on ICMP ping seq 3 (`312.8 ms`); earlier baseline run observed `~21.8–22.4%` uplink loss during a burst coinciding with that radio power-save window, while the clean rerun hit `0%` loss across every test. One minor Android console warning was logged during Test 4's simultaneous teardown/restart window: `sip.Invitation | Invalid session state Establishing`.*
+
+### 9.3 Real Hardware Wi-Fi Flicker & `restartIce()` Recovery
+
+| Metric | Measured Value |
+| --- | --- |
+| Simulated outage | `adb shell svc wifi disable` → 2 s → `svc wifi enable` |
+| Pre-drop state | `ice=connected`, `tx=44`, `rx=47`, `rtt=9 ms`, `jitter=1 ms`, `iceRestartCount=0` |
+| Post-recovery state | **`recovered=true`**, `ice=connected`, **`iceRestartCount=2`** *(CDR `#61`: `dur=13`, `billsec=10`, `₹0.0000`)* |
+| Total outage + Wi-Fi re-assoc + media resume | **`9,416 ms`** *(call remained `ESTABLISHED`, never hung up)* |
+| Post-recovery RTT / Jitter / Loss / TX / RX | **`25 ms` / `1 ms` / `0%` / `492 pkts` / `156 pkts`** |
+
+### 9.4 Real-Router Tier 1 Offline LAN Check (`lan_peer.py`, Direct Wi-Fi — No `localhost` Tunnel)
+
+| Check | Measured Value |
+| --- | --- |
+| Direct HTTPS access from Android Chrome (`192.168.1.42`) to Mac (`https://192.168.1.38:8765`) | **PASS** (`HTTP 200`, loaded over real Wi-Fi router; zero AP client isolation) |
+| UDP multicast beacon (`callhelper-offline-lan-v2`) | **Mac-side RX confirmed** (`from=('192.168.1.38', 50436)`); Android userspace multicast RX was **not** independently probed (no Python/Termux listener on Android shell) |
+| Direct cross-device WebRTC host-to-host candidate pair | **`192.168.1.42:40863 <-> 192.168.1.38:50695`** (`typ host` UDP on both devices; `/qr-card` used to bypass a background browser tab polling `/api/peers?browser=1`) |
+| Android Chrome telemetry (`audio/opus`) | `rtt=11 ms`, `jitter=2 ms`, `tx=171 pkts (9,381 B)` (speech-mode Opus), `rx=173 pkts (51,932 B)` (Mac 440 Hz tone Opus) |
+| Mac `aiortc` telemetry (`audio/opus`) | `packetsSent=174 (52,228 B)`, `packetsReceived=171 (9,381 B)`, **`packetsLost=0`**, `decodedFrames=167`, **`nonzeroRmsFrames=83`**, `lastRms=0.27`, `peakRms=10.79` |
+| Outbound public internet requests | **`0`** (verified during earlier same-router UI load on `https://192.168.1.38:8765/`) |
+
+> **Note on `ice` field capture:** In the direct `/qr-card` script, `iceConnectionState` printed `"closed"` only because it was sampled *after* `pc.close()`; active DTLS-SRTP media is proven directly by the selected real-LAN candidate pair (`192.168.1.42:40863 <-> 192.168.1.38:50695`), genuinely asymmetric cross-device RTP byte counts (`9,381 B` vs `51,932 B`), `0` lost packets, and `167` decoded Opus frames (`83` non-zero RMS frames, `peakRms=10.79`) on Mac `aiortc`.
+
+> **Real-radio takeaway:** Real Wi-Fi power-save bursts can cause brief RTT spikes (`~293–313 ms`) and intermittent uplink loss (`0%` on the clean rerun vs. `~22%` on an earlier power-save burst). Opus FEC/PLC keeps speech intelligible, and disabling Wi-Fi power-save / enabling WMM Voice QoS (`DSCP EF`) is the recommended next tuning step for production mobile clients.
+
+### 9.5 Phase 5B.1: Uplink Packet-Loss Root Cause, Tuning & Before vs. After
+
+**Root-cause diagnosis:**
+1. **Host & Docker UDP buffers are clean:** `netstat -s -p udp` on macOS reported **`0 dropped due to full socket buffers`**, and `/proc/net/snmp` across all three Asterisk containers showed **`InErrors=0`, `RcvbufErrors=0`, `SndbufErrors=0`** (`asterisk-core`: `3,527` rx / `3,489` tx, `peer-voip`: `509` rx / `486` tx, `mock-carrier`: `259` rx / `235` tx).
+2. **Android 2.4 GHz Wi-Fi power-save confirmed:** `adb shell dumpsys wifi` on `RITIK111-2.4G` (`RSSI: -32 dBm`, `300 Mbps`, `2462 MHz`) reported **`mSuspendOptimizationsEnabled true`** and **`mPowerSaveDisableRequests 0`**. A 5-second ICMP ping (`ping -c 25 -i 0.2 192.168.1.42`) showed `0.0%` loss with a periodic **1-second beacon sleep spike** (`~113–122 ms` every 5th packet vs. `8–11 ms` baseline, `min/avg/max/stddev = 7.73 / 38.57 / 122.08 / 43.57 ms`).
+3. **Additional real bug caught & fixed:** Recreating `asterisk-core` gave it a random Docker container ID (`9e1bba61b94f`) starting with a digit, which SIP.js strictly rejects in `From:` headers (RFC 3261 `toplabel` must start with `ALPHA`), dropping `OPTIONS` keepalives and marking contacts `Unavail`. Fixed permanently by setting explicit `hostname:` (`asterisk-core`, `asterisk-peer-voip`, `asterisk-mock-carrier`) in `infra/docker-compose.yml`.
+4. **Tuning applied across all 3 Asterisk 22 instances + WebRTC client:**
+   - Added `codecs.conf` (`[plc] genericplc => true`, `[opus] fec=yes`, `dtx=no`, `packet_loss=15`, `application=voip`, `max_playback_rate=48000`, `bitrate=auto`). *(Note: ARM64 Debian lacks Digium's binary `codec_opus.so` transcoder; Opus runs in native pass-through via `res_format_attr_opus.so`, and live SIP logger confirmed **`a=fmtp:111 minptime=10;useinbandfec=1`** and **`a=fmtp:107 minptime=10;useinbandfec=1`** negotiated end-to-end.)*
+   - Enabled Asterisk 22 read-side adaptive jitter buffer **`Set(JITTERBUFFER(adaptive)=200,1000,40)`** (`func_jitterbuffer.so`) in `extensions.conf` on `asterisk-core`, `asterisk-peer-voip`, and `asterisk-mock-carrier`. *(In Asterisk 22 `chan_pjsip`, legacy `chan_sip` `jbenable`/`jbimpl`/`jbmaxsize` flags are replaced by `JITTERBUFFER(adaptive)`.)*
+   - Set **`tos_audio=ef` (`184`)** and **`cos_audio=5`** on static PJSIP templates/trunks to request WMM Voice (`AC_VO`) priority.
+   - Guarded `answerCall()` (`session.state !== SessionState.Initial`) and `triggerIceRestartInternal()` (`reinviteInFlightRef`) in `web-dialer/src/lib/useSipPhone.ts`, eliminating the earlier `Invalid session state Establishing` console error.
+
+**Before vs. After (`android-real-device-call-test.mjs`):**
+
+| Test | Before (Run 1: `#54–#56`) Loss / Jitter / RTT | After Phase 5B.1 (Run `#65–#68`) Loss / Jitter / RTT | CDR Row & Status |
+| --- | --- | --- | --- |
+| **Test 1** Mac `1001` RX (from Android) | **`22.22%`** / `10 ms` / `1 ms` | **`0%`** / `11 ms` / `0 ms` | `#65` `ROUTE_FREE_IP`, `ANSWERED`, `dur=9`, `billsec=6`, `₹0.0000` |
+| **Test 1** Android `1002` RX (from Mac) | `0%` / `2 ms` / `9 ms` | **`0%`** / `3 ms` / `12 ms` | *(same call)* |
+| **Test 2** Android → Peered VoIP (`+919800000001`) | **`21.83%`** / `14 ms` / `11 ms` | **`0%`** / `11 ms` / `15 ms` | `#66` `ROUTE_FREE_IP`, `ANSWERED`, `dur=5`, `billsec=5`, `₹0.0000` |
+| **Test 3** Android → Mock Carrier (`+919999000001`, CLI=`1002`) | **`22.43%`** / `22 ms` / `8 ms` | **`0%`** / `8 ms` / `11 ms` | `#67` `ROUTE_MOCK_CARRIER`, `ANSWERED`, `dur=5`, `billsec=5`, `₹0.3500/min` (`₹0.0292`) |
+| **Test 4** Real Wi-Fi Flicker + `restartIce()` | `recovered=true`, `9,343 ms`, `iceRestarts=2`, stuck `#57` `ROUTED` | **`recovered=true`, `10,236 ms`, `iceRestarts=1`, `0%` loss** *(survived DHCP IP change `192.168.1.42 → 192.168.1.37`)* | `#68` `ROUTE_FREE_IP`, **`ANSWERED`, `dur=14`, `billsec=11`**, `₹0.0000` |
+
+- **New stuck `ROUTED` rows after Phase 5B.1 run:** **`0`** (historical `#57` predates the Test 4 teardown fix).
+- **Android Chrome console errors:** **`0`**.
+- **Upgraded Tier 1 Direct UI P2P Check (`https://192.168.1.38:8765/`, clicking `Call Local AIORTC Node` directly on Android Chrome — zero tunnel, zero Asterisk/Kamailio, zero STUN/TURN):**
+  - Connected in **`641 ms`**, live **`iceConnectionState: "connected"`**, `connectionState: "connected"`, `codec: "audio/opus"`, `rttMs: 24`, Android `tx=158 (5,856 B)` / `rx=158 (47,444 B)`.
+  - Mac `aiortc` live: `iceConnectionState: "completed"`, **`dtlsState: "connected"`**, `tx=172 (51,633 B)` / `rx=171 (6,317 B)`, **`packetsLost: 0`**, `decodedFrames: 167`, `nonzeroRmsFrames: 9`, `peakRms: 18.67`.
+  - **`EXTERNAL_REQUESTS: []`**, **`CONSOLE_ERRORS: []`**.
+
+

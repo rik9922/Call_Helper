@@ -272,7 +272,10 @@ def build_offline_html(self_info: dict[str, Any]) -> str:
   <div class="card">
     <div class="row">
       <h2 class="title" style="font-size:15px">Discovered Peers on Same Wi-Fi</h2>
-      <span class="sub" id="status-text">Scanning UDP multicast 239.255.42.99…</span>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span class="sub" id="status-text">Scanning UDP multicast 239.255.42.99…</span>
+        <button class="btn-call" id="btn-call-local-aiortc" data-testid="call-local-aiortc">Call Local AIORTC Node</button>
+      </div>
     </div>
     <div class="peers" id="peers-list">
       <p class="sub">Waiting for nearby LAN peers…</p>
@@ -440,14 +443,15 @@ def build_offline_html(self_info: dict[str, Any]) -> str:
     return peerConn;
   }}
 
-  async function callPeer(peer) {{
+  async function callPeer(peer, forceAiortc = false) {{
     setPhase("OUTGOING", peer.name);
     const peerConn = await buildPeerConn(peer.name);
     const offer = await peerConn.createOffer();
     await peerConn.setLocalDescription(offer);
     await waitIce(peerConn);
 
-    const url = `${{peer.scheme || selfInfo.scheme}}://${{peer.ip}}:${{peer.port}}/signal/offer`;
+    const qs = forceAiortc ? "?target=aiortc" : "";
+    const url = `${{peer.scheme || selfInfo.scheme}}://${{peer.ip}}:${{peer.port}}/signal/offer${{qs}}`;
     const res = await fetch(url, {{
       method: "POST",
       headers: {{ "Content-Type": "application/json" }},
@@ -468,6 +472,11 @@ def build_offline_html(self_info: dict[str, Any]) -> str:
     await peerConn.setRemoteDescription(new RTCSessionDescription({{ type: "answer", sdp: ans.sdp }}));
     setPhase("ESTABLISHED", peer.name);
   }}
+
+  document.getElementById("btn-call-local-aiortc").onclick = () => {{
+    if (callPhase !== "IDLE") return;
+    callPeer({{ name: selfInfo.name + " (aiortc)", ip: selfInfo.ip, port: selfInfo.port, scheme: selfInfo.scheme }}, true);
+  }};
 
   document.getElementById("btn-answer").onclick = async () => {{
     if (!pendingOffer) return;
@@ -685,9 +694,10 @@ class OfflineLanNode:
     async def _handle_signal_offer(self, request: web.Request) -> web.Response:
         body = await request.json()
         call_id = body.get("call_id") or f"lan-{uuid.uuid4().hex[:8]}"
+        force_aiortc = request.query.get("target") == "aiortc"
 
         # If a browser UI tab is actively open on this node, hand off to the user to Answer!
-        browser_active = (time.monotonic() - self.last_browser_poll) < 3.0
+        browser_active = (not force_aiortc) and ((time.monotonic() - self.last_browser_poll) < 3.0)
         if browser_active:
             fut: asyncio.Future[dict[str, Any] | None] = asyncio.get_running_loop().create_future()
             self.answer_waiters[call_id] = fut

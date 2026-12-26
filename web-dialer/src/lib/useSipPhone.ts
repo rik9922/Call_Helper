@@ -85,6 +85,7 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
   const reconnectAttemptRef = useRef<number>(0);
   const shouldBeConnectedRef = useRef<boolean>(false);
   const iceRestartCountRef = useRef<number>(0);
+  const reinviteInFlightRef = useRef<boolean>(false);
   const lastErrorRef = useRef<string | null>(null);
 
   const clearCallTimers = useCallback(() => {
@@ -116,7 +117,10 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
     try {
       const report = await pc.getStats();
       let candidatePairType = "-";
+      let localCandidate = "-";
+      let remoteCandidate = "-";
       let rttMs: number | null = null;
+      let jitterMs: number | null = null;
       let codec = "-";
       let bytesSent = 0;
       let bytesReceived = 0;
@@ -124,7 +128,7 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
       let packetsReceived = 0;
       let packetsLost = 0;
 
-      const candidates = new Map<string, RTCStats & { candidateType?: string }>();
+      const candidates = new Map<string, RTCStats & { candidateType?: string; address?: string; ip?: string; port?: number }>();
       const codecs = new Map<string, RTCStats & { mimeType?: string }>();
       let selectedPair: (RTCStats & { localCandidateId?: string; remoteCandidateId?: string; currentRoundTripTime?: number }) | null = null;
 
@@ -161,12 +165,16 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
             bytesReceived?: number;
             packetsReceived?: number;
             packetsLost?: number;
+            jitter?: number;
             codecId?: string;
           };
           if (inp.kind === "audio" || inp.mediaType === "audio") {
             bytesReceived += inp.bytesReceived ?? 0;
             packetsReceived += inp.packetsReceived ?? 0;
             packetsLost += inp.packetsLost ?? 0;
+            if (typeof inp.jitter === "number") {
+              jitterMs = Math.round(inp.jitter * 1000 * 100) / 100;
+            }
             if (codec === "-" && inp.codecId && codecs.has(inp.codecId)) {
               codec = codecs.get(inp.codecId)?.mimeType ?? "-";
             }
@@ -180,8 +188,14 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
           remoteCandidateId?: string;
           currentRoundTripTime?: number;
         };
-        const localType = sp.localCandidateId ? candidates.get(sp.localCandidateId)?.candidateType ?? "?" : "?";
-        const remoteType = sp.remoteCandidateId ? candidates.get(sp.remoteCandidateId)?.candidateType ?? "?" : "?";
+        const lc = sp.localCandidateId ? candidates.get(sp.localCandidateId) : undefined;
+        const rc = sp.remoteCandidateId ? candidates.get(sp.remoteCandidateId) : undefined;
+        const localType = lc?.candidateType ?? "?";
+        const remoteType = rc?.candidateType ?? "?";
+        const lAddr = lc?.address ?? lc?.ip ?? "?";
+        const rAddr = rc?.address ?? rc?.ip ?? "?";
+        localCandidate = `${localType}:${lAddr}:${lc?.port ?? "?"}`;
+        remoteCandidate = `${remoteType}:${rAddr}:${rc?.port ?? "?"}`;
         candidatePairType = `${localType} ↔ ${remoteType}`;
         if (typeof sp.currentRoundTripTime === "number") {
           rttMs = Math.round(sp.currentRoundTripTime * 1000 * 10) / 10;
@@ -209,8 +223,11 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
         connectionState: pc.connectionState,
         iceGatheringState: pc.iceGatheringState,
         candidatePairType,
+        localCandidate,
+        remoteCandidate,
         codec,
         rttMs,
+        jitterMs,
         packetLossPct,
         bytesSent,
         bytesReceived,
@@ -228,7 +245,8 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
   const triggerIceRestartInternal = useCallback(async (session: Session) => {
     const sdh = getSdh(session);
     const pc = sdh?.peerConnection;
-    if (!pc) return;
+    if (!pc || session.state !== SessionState.Established || reinviteInFlightRef.current) return;
+    reinviteInFlightRef.current = true;
     iceRestartCountRef.current += 1;
     setLastEvent(`ICE restart triggered (#${iceRestartCountRef.current})`);
     try {
@@ -241,6 +259,8 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
       setLastEvent(`ICE restart re-INVITE sent (#${iceRestartCountRef.current})`);
     } catch (err) {
       setLastEvent(`ICE restart error: ${err instanceof Error ? err.message : "unknown"}`);
+    } finally {
+      reinviteInFlightRef.current = false;
     }
   }, []);
 
@@ -253,6 +273,7 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
       setIsHeld(false);
       setCallDurationSec(0);
       iceRestartCountRef.current = 0;
+      reinviteInFlightRef.current = false;
 
       session.stateChange.addListener((state) => {
         if (state === SessionState.Establishing) {
@@ -516,7 +537,7 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
 
   const answerCall = useCallback(async () => {
     const session = sessionRef.current;
-    if (!(session instanceof Invitation)) return;
+    if (!(session instanceof Invitation) || session.state !== SessionState.Initial) return;
     setLastEvent("Answering call…");
     await session.accept({
       sessionDescriptionHandlerOptions: {
