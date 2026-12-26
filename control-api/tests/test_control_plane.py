@@ -40,6 +40,9 @@ def cleanup_registry():
                 conn.execute("DELETE FROM private_enum_records WHERE number_e164 = %s", (num,))
                 conn.execute("DELETE FROM virtual_numbers WHERE number_e164 = %s", (num,))
             for acc in data["accounts"]:
+                conn.execute("DELETE FROM ps_endpoints WHERE id = %s", (acc,))
+                conn.execute("DELETE FROM ps_auths WHERE id = %s", (acc,))
+                conn.execute("DELETE FROM ps_aors WHERE id = %s", (acc,))
                 conn.execute("DELETE FROM private_enum_records WHERE number_e164 = %s", (acc,))
                 conn.execute("DELETE FROM subscribers WHERE account_code = %s", (acc,))
 
@@ -81,9 +84,12 @@ def test_simless_password_signup_and_login(client: TestClient, cleanup_registry)
     assert me.status_code == 200
     assert me.json()["account_code"] == acct
 
-    # Verify initial registration JWT also works
+    # Verify initial registration JWT also works and dynamic PJSIP Realtime creds exist
     me2 = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert me2.status_code == 200
+    sip_creds = client.get("/api/v1/auth/sip-credentials?host=localhost", headers={"Authorization": f"Bearer {token}"})
+    assert sip_creds.status_code == 200, sip_creds.text
+    assert sip_creds.json()["sip_username"] == acct
 
 
 def test_simless_ed25519_keypair_signup_and_challenge_login(client: TestClient, cleanup_registry):

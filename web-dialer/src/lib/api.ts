@@ -59,10 +59,30 @@ export const api = {
       null
     ),
 
-  register: (payload: { account_code: string; display_name: string; email?: string; password: string }) =>
+  register: (payload: {
+    account_code: string;
+    display_name: string;
+    email?: string;
+    password?: string;
+    ed25519_public_key?: string;
+  }) =>
     apiFetch<{ access_token: string; subscriber: Subscriber }>(
       "/api/v1/auth/register",
       { method: "POST", body: JSON.stringify(payload) },
+      null
+    ),
+
+  ed25519Challenge: (identifier: string) =>
+    apiFetch<{ nonce: string; expires_at: string }>(
+      "/api/v1/auth/ed25519/challenge",
+      { method: "POST", body: JSON.stringify({ identifier }) },
+      null
+    ),
+
+  ed25519Verify: (identifier: string, nonce: string, signature: string) =>
+    apiFetch<{ access_token: string; subscriber: Subscriber }>(
+      "/api/v1/auth/ed25519/verify",
+      { method: "POST", body: JSON.stringify({ identifier, nonce, signature }) },
       null
     ),
 

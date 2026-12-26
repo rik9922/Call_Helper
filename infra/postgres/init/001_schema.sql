@@ -50,32 +50,6 @@ CREATE TABLE IF NOT EXISTS mock_carrier_numbers (
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 4. Call Detail Records (CDRs)
-CREATE TABLE IF NOT EXISTS cdrs (
-    id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    call_id           TEXT NOT NULL,
-    caller_account    TEXT,
-    caller_cli        TEXT NOT NULL,
-    callee_number     TEXT NOT NULL,
-    route_path        TEXT NOT NULL
-                      CHECK (route_path IN ('ip_local_free', 'hybrid_carrier_trunk', 'echo_test', 'tone_test', 'unknown')),
-    trunk_name        TEXT,
-    sip_status_code   INTEGER,
-    disposition       TEXT NOT NULL DEFAULT 'FAILED'
-                      CHECK (disposition IN ('ANSWERED', 'NO_ANSWER', 'BUSY', 'FAILED')),
-    media_codec       TEXT,
-    started_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    answered_at       TIMESTAMPTZ,
-    ended_at          TIMESTAMPTZ,
-    duration_sec      INTEGER NOT NULL DEFAULT 0 CHECK (duration_sec >= 0),
-    billsec           INTEGER NOT NULL DEFAULT 0 CHECK (billsec >= 0),
-    metadata          JSONB NOT NULL DEFAULT '{}'::jsonb
-);
-
-CREATE INDEX IF NOT EXISTS idx_cdrs_started_at ON cdrs (started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_cdrs_call_id ON cdrs (call_id);
-CREATE INDEX IF NOT EXISTS idx_cdrs_caller_account ON cdrs (caller_account);
-
 -- Seed 3 SIM-less test accounts (1001, 1002, 1003)
 INSERT INTO subscribers (account_code, display_name, email, sip_username, auth_method)
 VALUES

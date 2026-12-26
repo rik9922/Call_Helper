@@ -1,0 +1,18 @@
+[PostgreSQL Unicode]
+Description = PostgreSQL ODBC driver (Unicode)
+Driver      = /usr/lib/aarch64-linux-gnu/odbc/psqlodbcw.so
+Setup       = /usr/lib/aarch64-linux-gnu/odbc/libodbcpsqlS.so
+FileUsage   = 1
+
+[callhelper-pg]
+Description = Call_Helper PostgreSQL Realtime DSN
+Driver      = PostgreSQL Unicode
+Servername  = 172.28.0.10
+Port        = 5432
+Database    = ${POSTGRES_DB}
+Username    = ${POSTGRES_USER}
+Password    = ${POSTGRES_PASSWORD}
+Protocol    = 16
+SSLmode     = disable
+ReadOnly    = No
+ConnSettings =

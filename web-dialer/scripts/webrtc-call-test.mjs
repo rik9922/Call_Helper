@@ -1,22 +1,27 @@
 /**
- * Automated 2-browser WebRTC call test (/webrtc-call-test).
- * Reads credentials from ../infra/.env (zero hardcoded secrets).
- * Launches two isolated Chromium contexts with fake audio streams, verifies:
- *   1. User A (1001) & User B (1002) log in via SIM-less auth and register over WSS
- *   2. Call A -> B answers, ICE connects, RTP audio bytes/packets flow BOTH directions (increasing deltas)
- *   3. Clean hangup returns both tabs to IDLE
- *   4. Call A -> +919999000001 shows "Mock Carrier Fallback", auto-answers, ICE connects, RTP flows BOTH directions
- *   5. Zero console/page errors
+ * Call_Helper Phase 4.5 — Full Automated WebRTC E2E Test Suite.
+ *
+ * Tests:
+ *   1. User A (1001) & User B (1002) login + WSS register (strict mkcert TLS)
+ *   2. Internal call A (1001) -> B (1002) [Free IP / ENUM, Opus, bidirectional RTP]
+ *   3. Peered VoIP ENUM call A (1001) -> +919800000001 [live peer-voip echo, ₹0.00]
+ *   4. Mock Carrier call A (1001) -> +919999000001 [Sim ₹0.35/min, live echo]
+ *   5. Dynamic Realtime user 1004 signup (zero Asterisk restart) -> WebRTC call 1004 -> 1001
+ *   6. Ed25519 browser keypair signup -> Sign Out -> Ed25519 challenge-response login
+ *   7. Teardown restores 1001's default CLI back to +918000001001 & removes temp test users
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const envPath = path.resolve(__dirname, "../../infra/.env");
+const repoRoot = path.resolve(__dirname, "../..");
+const envPath = path.resolve(repoRoot, "infra/.env");
 const BASE_URL = process.env.WEB_DIALER_URL || "https://localhost:3000";
+const API_URL = process.env.CONTROL_API_URL || "http://127.0.0.1:8000";
 
 function loadEnv(filePath) {
   const env = {};
@@ -27,6 +32,70 @@ function loadEnv(filePath) {
     env[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
   }
   return env;
+}
+
+function resolveCachedChromium() {
+  if (process.env.PLAYWRIGHT_EXECUTABLE_PATH) return process.env.PLAYWRIGHT_EXECUTABLE_PATH;
+  const cacheDir = path.join(process.env.HOME || "", "Library/Caches/ms-playwright");
+  if (!fs.existsSync(cacheDir)) return undefined;
+  const dirs = fs
+    .readdirSync(cacheDir)
+    .filter((d) => /^chromium-\d+$/.test(d))
+    .sort((a, b) => Number(b.split("-")[1]) - Number(a.split("-")[1]));
+  for (const d of dirs) {
+    const candidate = path.join(cacheDir, d, "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function runPsql(sql) {
+  return execFileSync(
+    "docker",
+    [
+      "compose",
+      "-f",
+      path.join(repoRoot, "infra/docker-compose.yml"),
+      "--env-file",
+      envPath,
+      "exec",
+      "-T",
+      "postgres",
+      "sh",
+      "-c",
+      `psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "${sql.replace(/"/g, '\\"')}"`,
+    ],
+    { encoding: "utf8" }
+  );
+}
+
+async function restoreDefaultCli1001(password) {
+  const loginRes = await fetch(`${API_URL}/api/v1/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ identifier: "1001", password }),
+  });
+  if (!loginRes.ok) return;
+  const { access_token } = await loginRes.json();
+  const numsRes = await fetch(`${API_URL}/api/v1/numbers`, {
+    headers: { Authorization: `Bearer ${access_token}` },
+  });
+  if (!numsRes.ok) return;
+  const { numbers } = await numsRes.json();
+  const primary = numbers.find((n) => n.number_e164 === "+918000001001");
+  if (primary && !primary.is_default_cli) {
+    await fetch(`${API_URL}/api/v1/numbers/${primary.id}/active-cli`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${access_token}` },
+    });
+    console.log("[CLEANUP] Restored 1001 default CLI to +918000001001");
+  }
+}
+
+async function cleanupDynamicUsers(accounts) {
+  for (const acct of accounts) {
+    runPsql(`DELETE FROM ps_endpoints WHERE id='${acct}'; DELETE FROM ps_auths WHERE id='${acct}'; DELETE FROM ps_aors WHERE id='${acct}'; DELETE FROM private_enum_records WHERE number_e164='${acct}'; DELETE FROM subscribers WHERE account_code='${acct}';`);
+  }
 }
 
 async function loginAndRegister(page, account, password, label) {
@@ -81,26 +150,15 @@ async function waitForRtpFlow(page, label) {
   }
 }
 
-function resolveCachedChromium() {
-  if (process.env.PLAYWRIGHT_EXECUTABLE_PATH) return process.env.PLAYWRIGHT_EXECUTABLE_PATH;
-  const cacheDir = path.join(process.env.HOME || "", "Library/Caches/ms-playwright");
-  if (!fs.existsSync(cacheDir)) return undefined;
-  const dirs = fs
-    .readdirSync(cacheDir)
-    .filter((d) => /^chromium-\d+$/.test(d))
-    .sort((a, b) => Number(b.split("-")[1]) - Number(a.split("-")[1]));
-  for (const d of dirs) {
-    const candidate = path.join(cacheDir, d, "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return undefined;
-}
-
 async function main() {
   const env = loadEnv(envPath);
   const consoleErrors = [];
   const pageErrors = [];
+  const dynamicUsers = [];
   const executablePath = resolveCachedChromium();
+
+  // Pre-clean any leftover dynamic test accounts from aborted runs
+  await cleanupDynamicUsers(["1004", "edtest1"]);
 
   const browser = await chromium.launch({
     headless: true,
@@ -125,66 +183,159 @@ async function main() {
       p.on("pageerror", (err) => pageErrors.push(`[${name}] ${err.message}`));
     }
 
-    console.log("=== STEP 1: Login & WSS Register (Isolated Contexts A & B) ===");
+    console.log("=== STEP 1: Login & WSS Register (1001 & 1002 via PJSIP Realtime) ===");
     await Promise.all([
       loginAndRegister(pageA, "1001", env.SIP_PASS_1001, "Context A"),
       loginAndRegister(pageB, "1002", env.SIP_PASS_1002, "Context B"),
     ]);
-    await pageA.waitForTimeout(1500);
+    await pageA.waitForTimeout(1000);
 
     console.log("\n=== STEP 2: Internal WebRTC Call A (1001) -> B (1002) [Free IP / ENUM] ===");
     await pageA.fill("#dial-target", "1002");
-    await pageA.waitForSelector('[data-testid="route-badge"]', { timeout: 5000 });
-    const badgeAB = await pageA.locator('[data-testid="route-badge"]').innerText();
-    console.log(`[INFO] Route badge for 1002: ${badgeAB.replace(/\s+/g, " ").trim()}`);
-    if (!badgeAB.includes("Free IP / ENUM")) {
-      throw new Error(`Expected Free IP / ENUM badge for 1002, got: ${badgeAB}`);
-    }
-
+    await pageA.waitForFunction(
+      () => document.querySelector('[data-testid="route-badge"]')?.textContent?.includes("Free IP / ENUM"),
+      { timeout: 5000 }
+    );
     await pageA.getByRole("button", { name: /Call Now/i }).click();
     await pageB.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "INCOMING", { timeout: 15000 });
-    console.log("[PASS] Context B received INCOMING call notification");
-
     await pageB.getByRole("button", { name: /^Answer$/i }).click();
     await Promise.all([
       pageA.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "ESTABLISHED", { timeout: 15000 }),
       pageB.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "ESTABLISHED", { timeout: 15000 }),
     ]);
-    console.log("[PASS] Call A -> B ESTABLISHED on both peers");
-
     await Promise.all([
-      waitForRtpFlow(pageA, "A->B (Caller A)"),
-      waitForRtpFlow(pageB, "A->B (Callee B)"),
+      waitForRtpFlow(pageA, "A->B (Caller 1001)"),
+      waitForRtpFlow(pageB, "A->B (Callee 1002)"),
     ]);
-
-    // Clean hangup from A
     await pageA.getByRole("button", { name: /^Hangup$/i }).click();
     await Promise.all([
       pageA.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "IDLE", { timeout: 10000 }),
       pageB.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "IDLE", { timeout: 10000 }),
     ]);
-    console.log("[PASS] Clean hangup returned both A and B to IDLE");
+    console.log("[PASS] Clean hangup A -> B");
 
-    console.log("\n=== STEP 3: Mock Carrier Trunk Call A (1001) -> +919999000001 ===");
+    console.log("\n=== STEP 3: Peered VoIP ENUM Call A (1001) -> +919800000001 [Live Echo, ₹0.00] ===");
+    await pageA.fill("#dial-target", "+919800000001");
+    await pageA.waitForFunction(
+      () => document.querySelector('[data-testid="route-badge"]')?.textContent?.includes("Free IP / ENUM"),
+      { timeout: 5000 }
+    );
+    await pageA.getByRole("button", { name: /Call Now/i }).click();
+    await pageA.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "ESTABLISHED", { timeout: 15000 });
+    await waitForRtpFlow(pageA, "A->+919800000001 (Peered VoIP Echo)");
+    await pageA.getByRole("button", { name: /^Hangup$/i }).click();
+    await pageA.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "IDLE", { timeout: 10000 });
+    const peeredCdr = runPsql("SELECT route_decision, disposition, cost_per_min_inr, estimated_cost_inr FROM call_detail_records WHERE callee_normalized='+919800000001' ORDER BY id DESC LIMIT 1;");
+    if (!peeredCdr.includes("ROUTE_FREE_IP") || !peeredCdr.includes("0.0000")) {
+      throw new Error(`Unexpected peered_voip CDR: ${peeredCdr}`);
+    }
+    console.log("[PASS] Peered VoIP CDR logged as ROUTE_FREE_IP with ₹0.0000 cost");
+
+    console.log("\n=== STEP 4: Mock Carrier Trunk Call A (1001) -> +919999000001 ===");
     await pageA.fill("#dial-target", "+919999000001");
     await pageA.waitForFunction(
       () => document.querySelector('[data-testid="route-badge"]')?.textContent?.includes("Mock Carrier Fallback"),
       { timeout: 5000 }
     );
-    const badgeCarrier = await pageA.locator('[data-testid="route-badge"]').innerText();
-    console.log(`[PASS] Route badge for +919999000001: ${badgeCarrier.replace(/\s+/g, " ").trim()}`);
-
     await pageA.getByRole("button", { name: /Call Now/i }).click();
     await pageA.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "ESTABLISHED", { timeout: 15000 });
-    console.log("[PASS] Call A -> +919999000001 ESTABLISHED (mock carrier auto-answer echo)");
-
-    await waitForRtpFlow(pageA, "A->+919999000001 (Caller A)");
-
+    await waitForRtpFlow(pageA, "A->+919999000001 (Mock Carrier Echo)");
     await pageA.getByRole("button", { name: /^Hangup$/i }).click();
     await pageA.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "IDLE", { timeout: 10000 });
-    console.log("[PASS] Clean hangup from mock carrier call");
 
-    console.log("\n=== STEP 4: Console & Page Error Audit ===");
+    console.log("\n=== STEP 5: Dynamic User 1004 (Zero Asterisk Restart) -> WebRTC Call 1004 -> 1001 ===");
+    const pass1004 = `dyn-${Date.now()}-secret`;
+    const regRes = await fetch(`${API_URL}/api/v1/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        account_code: "1004",
+        display_name: "Dynamic User 1004",
+        email: "1004@callhelper.local",
+        password: pass1004,
+      }),
+    });
+    if (regRes.status !== 201) {
+      throw new Error(`Failed to register 1004: ${regRes.status} ${await regRes.text()}`);
+    }
+    dynamicUsers.push("1004");
+
+    const endpointsOut = execFileSync(
+      "docker",
+      [
+        "compose",
+        "-f",
+        path.join(repoRoot, "infra/docker-compose.yml"),
+        "--env-file",
+        envPath,
+        "exec",
+        "-T",
+        "asterisk-core",
+        "asterisk",
+        "-rx",
+        "pjsip show endpoint 1004",
+      ],
+      { encoding: "utf8" }
+    );
+    if (!endpointsOut.includes("Endpoint:  1004/")) {
+      throw new Error(`Asterisk Realtime did not display 1004 without restart:\n${endpointsOut}`);
+    }
+    console.log("[PASS] Asterisk PJSIP Realtime shows Endpoint 1004 LIVE with ZERO restart!");
+
+    const ctxC = await browser.newContext({ ignoreHTTPSErrors: false, permissions: ["microphone"] });
+    const pageC = await ctxC.newPage();
+    pageC.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(`[C-1004] ${msg.text()}`);
+    });
+    pageC.on("pageerror", (err) => pageErrors.push(`[C-1004] ${err.message}`));
+
+    await loginAndRegister(pageC, "1004", pass1004, "Context C (Dynamic)");
+    await pageC.waitForTimeout(800);
+    await pageC.fill("#dial-target", "1001");
+    await pageC.getByRole("button", { name: /Call Now/i }).click();
+    await pageA.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "INCOMING", { timeout: 15000 });
+    await pageA.getByRole("button", { name: /^Answer$/i }).click();
+    await Promise.all([
+      pageC.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "ESTABLISHED", { timeout: 15000 }),
+      pageA.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "ESTABLISHED", { timeout: 15000 }),
+    ]);
+    await waitForRtpFlow(pageC, "1004->1001 (Dynamic Caller)");
+    await pageC.getByRole("button", { name: /^Hangup$/i }).click();
+    await Promise.all([
+      pageC.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "IDLE", { timeout: 10000 }),
+      pageA.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "IDLE", { timeout: 10000 }),
+    ]);
+    console.log("[PASS] Dynamic user 1004 -> 1001 call completed cleanly!");
+    await ctxC.close();
+
+    console.log("\n=== STEP 6: Ed25519 Browser Keypair Signup -> Sign Out -> Challenge Login ===");
+    const ctxD = await browser.newContext({ ignoreHTTPSErrors: false, permissions: ["microphone"] });
+    const pageD = await ctxD.newPage();
+    pageD.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(`[D-Ed25519] ${msg.text()}`);
+    });
+    pageD.on("pageerror", (err) => pageErrors.push(`[D-Ed25519] ${err.message}`));
+
+    await pageD.goto(BASE_URL, { waitUntil: "domcontentloaded" });
+    await pageD.getByRole("tab", { name: /Create Account/i }).click();
+    await pageD.getByTestId("auth-method-ed25519").click();
+    await pageD.fill("#auth-identifier", "edtest1");
+    await pageD.fill("#auth-display-name", "Ed25519 UI Test");
+    dynamicUsers.push("edtest1");
+    await pageD.getByRole("button", { name: /Generate Key & Create Account/i }).click();
+    await pageD.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.registrationStatus === "REGISTERED", { timeout: 20000 });
+    console.log("[PASS] Ed25519 signup generated browser keypair and REGISTERED over WSS");
+
+    await pageD.getByRole("button", { name: /Sign Out/i }).first().click();
+    await pageD.waitForSelector("#auth-identifier", { timeout: 10000 });
+    await pageD.getByTestId("auth-method-ed25519").click();
+    await pageD.fill("#auth-identifier", "edtest1");
+    await pageD.getByRole("button", { name: /Sign Challenge & Connect/i }).click();
+    await pageD.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.registrationStatus === "REGISTERED", { timeout: 20000 });
+    console.log("[PASS] Ed25519 challenge-response login succeeded and re-REGISTERED over WSS!");
+    await ctxD.close();
+
+    console.log("\n=== STEP 7: Console & Page Error Audit ===");
     if (consoleErrors.length > 0 || pageErrors.length > 0) {
       console.error("Console errors:", consoleErrors);
       console.error("Page errors:", pageErrors);
@@ -197,6 +348,8 @@ async function main() {
     await ctxB.close();
   } finally {
     await browser.close();
+    await restoreDefaultCli1001(env.SIP_PASS_1001);
+    await cleanupDynamicUsers(dynamicUsers);
   }
 }
 

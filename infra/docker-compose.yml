@@ -64,7 +64,9 @@ services:
       retries: 5
 
   asterisk-core:
-    image: andrius/asterisk:22.12.0_debian-trixie
+    build:
+      context: ./asterisk-core
+      dockerfile: Dockerfile
     platform: linux/arm64
     container_name: callhelper-asterisk-core
     restart: unless-stopped
@@ -72,6 +74,9 @@ services:
     environment:
       HOST_LAN_IP: ${HOST_LAN_IP}
       SIP_DOMAIN: ${SIP_DOMAIN}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       SIP_PASS_1001: ${SIP_PASS_1001}
       SIP_PASS_1002: ${SIP_PASS_1002}
       SIP_PASS_1003: ${SIP_PASS_1003}
@@ -93,6 +98,11 @@ services:
     volumes:
       - ./asterisk-core/entrypoint.sh:/opt/callhelper/entrypoint.sh:ro
       - ./asterisk-core/config/pjsip.conf.tmpl:/opt/callhelper/pjsip.conf.tmpl:ro
+      - ./asterisk-core/config/odbc.ini.tmpl:/opt/callhelper/odbc.ini.tmpl:ro
+      - ./asterisk-core/config/res_odbc.conf.tmpl:/opt/callhelper/res_odbc.conf.tmpl:ro
+      - ./asterisk-core/config/extconfig.conf:/etc/asterisk/extconfig.conf:ro
+      - ./asterisk-core/config/sorcery.conf:/etc/asterisk/sorcery.conf:ro
+      - ./asterisk-core/config/modules.conf:/etc/asterisk/modules.conf:ro
       - ./asterisk-core/config/extensions.conf:/etc/asterisk/extensions.conf:ro
       - ./asterisk-core/config/http.conf:/etc/asterisk/http.conf:ro
       - ./asterisk-core/config/rtp.conf:/etc/asterisk/rtp.conf:ro
@@ -101,6 +111,31 @@ services:
     networks:
       callnet:
         ipv4_address: 172.28.0.30
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  asterisk-peer-voip:
+    image: andrius/asterisk:22.12.0_debian-trixie
+    platform: linux/arm64
+    container_name: callhelper-peer-voip
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/opt/callhelper/entrypoint.sh"]
+    ports:
+      - "127.0.0.1:26060:5060/udp"
+      - "10300-10399:10300-10399/udp"
+    volumes:
+      - ./asterisk-peer-voip/entrypoint.sh:/opt/callhelper/entrypoint.sh:ro
+      - ./asterisk-peer-voip/config/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./asterisk-peer-voip/config/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./asterisk-peer-voip/config/modules.conf:/etc/asterisk/modules.conf:ro
+      - ./asterisk-peer-voip/config/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./asterisk-peer-voip/config/logger.conf:/etc/asterisk/logger.conf:ro
+    networks:
+      callnet:
+        ipv4_address: 172.28.0.70
     healthcheck:
       test: ["CMD-SHELL", "asterisk -rx 'core show uptime' >/dev/null 2>&1"]
       interval: 5s
@@ -124,6 +159,7 @@ services:
       - ./asterisk-mock-carrier/entrypoint.sh:/opt/callhelper/entrypoint.sh:ro
       - ./asterisk-mock-carrier/config/pjsip.conf.tmpl:/opt/callhelper/pjsip.conf.tmpl:ro
       - ./asterisk-mock-carrier/config/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./asterisk-mock-carrier/config/modules.conf:/etc/asterisk/modules.conf:ro
       - ./asterisk-mock-carrier/config/rtp.conf:/etc/asterisk/rtp.conf:ro
       - ./asterisk-mock-carrier/config/logger.conf:/etc/asterisk/logger.conf:ro
     networks:
@@ -144,6 +180,8 @@ services:
       asterisk-core:
         condition: service_healthy
       asterisk-mock-carrier:
+        condition: service_healthy
+      asterisk-peer-voip:
         condition: service_healthy
     command: ["-DD", "-E", "-f", "/etc/kamailio/kamailio.cfg"]
     ports:

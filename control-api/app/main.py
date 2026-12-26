@@ -35,8 +35,57 @@ from app.security import (
 )
 
 
+def _provision_pjsip_realtime(
+    conn: Connection,
+    account_code: str,
+    display_name: str,
+    sip_password: str,
+    sip_domain: str,
+    caller_cli: str | None = None,
+) -> None:
+    """Upsert Asterisk 22 PJSIP Realtime rows (ps_aors, ps_auths, ps_endpoints)."""
+    cid_num = caller_cli or account_code
+    conn.execute(
+        """
+        INSERT INTO ps_aors (id, max_contacts, remove_existing, qualify_frequency, support_path)
+        VALUES (%s, 5, 'yes', 30, 'yes')
+        ON CONFLICT (id) DO NOTHING
+        """,
+        (account_code,),
+    )
+    conn.execute(
+        """
+        INSERT INTO ps_auths (id, auth_type, password, username, realm)
+        VALUES (%s, 'userpass', %s, %s, %s)
+        ON CONFLICT (id) DO UPDATE
+            SET password = EXCLUDED.password,
+                username = EXCLUDED.username,
+                realm = EXCLUDED.realm
+        """,
+        (account_code, sip_password, account_code, sip_domain),
+    )
+    conn.execute(
+        """
+        INSERT INTO ps_endpoints (
+            id, aors, auth, context, disallow, allow,
+            direct_media, rtp_symmetric, force_rport, rewrite_contact,
+            webrtc, dtls_auto_generate_cert, trust_id_inbound, send_pai,
+            callerid, max_audio_streams, max_video_streams
+        )
+        VALUES (
+            %s, %s, %s, 'from-internal', 'all', 'opus,ulaw,alaw',
+            'no', 'yes', 'yes', 'yes',
+            'yes', 'yes', 'yes', 'yes',
+            %s, 1, 0
+        )
+        ON CONFLICT (id) DO NOTHING
+        """,
+        (account_code, account_code, account_code, f"{display_name} <{cid_num}>"),
+    )
+
+
 def _seed_lab_passwords() -> None:
-    """Seed password_hash for pre-seeded accounts (1001-1003) from env vars if unset."""
+    """Seed password_hash and PJSIP Realtime rows for lab accounts (1001-1003) from env vars."""
     settings = get_settings()
     if not settings.sip_seed_passwords:
         return
@@ -45,13 +94,26 @@ def _seed_lab_passwords() -> None:
         with conn.transaction():
             for acct, secret in settings.sip_seed_passwords.items():
                 row = conn.execute(
-                    "SELECT id, password_hash FROM subscribers WHERE account_code = %s",
+                    "SELECT id, display_name, password_hash FROM subscribers WHERE account_code = %s",
                     (acct,),
                 ).fetchone()
-                if row and not row["password_hash"]:
-                    conn.execute(
-                        "UPDATE subscribers SET password_hash = %s WHERE id = %s",
-                        (hash_password(secret), row["id"]),
+                if row:
+                    if not row["password_hash"]:
+                        conn.execute(
+                            "UPDATE subscribers SET password_hash = %s WHERE id = %s",
+                            (hash_password(secret), row["id"]),
+                        )
+                    cli_row = conn.execute(
+                        "SELECT number_e164 FROM virtual_numbers WHERE subscriber_id = %s AND is_default_cli = TRUE LIMIT 1",
+                        (row["id"],),
+                    ).fetchone()
+                    _provision_pjsip_realtime(
+                        conn,
+                        acct,
+                        row["display_name"],
+                        secret,
+                        settings.sip_domain,
+                        cli_row["number_e164"] if cli_row else acct,
                     )
 
 
@@ -227,6 +289,16 @@ def register(payload: RegisterRequest, conn: Connection = Depends(get_conn)) -> 
                 settings.sip_domain,
                 "Internal Account",
             )
+            # Provision dynamic Asterisk PJSIP Realtime endpoint (no restart required)
+            sip_secret = payload.password if payload.password else secrets.token_urlsafe(18)
+            _provision_pjsip_realtime(
+                conn,
+                sub["sip_username"],
+                sub["display_name"],
+                sip_secret,
+                settings.sip_domain,
+                sub["account_code"],
+            )
     except pg_errors.UniqueViolation as exc:
         raise HTTPException(status_code=409, detail="account_code, email, or ed25519_public_key already exists") from exc
 
@@ -312,15 +384,25 @@ def me(sub: dict[str, Any] = Depends(get_current_subscriber)) -> dict[str, Any]:
 def get_sip_credentials(
     host: str | None = Query(default=None, description="Browser host for constructing wss:// URL"),
     sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
 ) -> dict[str, Any]:
-    """Return WebRTC SIP WSS config and ephemeral TURN REST credentials (never hardcoded in UI)."""
+    """Return WebRTC SIP WSS config from Postgres PJSIP Realtime + ephemeral TURN REST creds."""
     settings = get_settings()
     acct = sub["account_code"]
-    sip_password = settings.sip_seed_passwords.get(acct)
+    auth_row = conn.execute(
+        "SELECT username, password, realm FROM ps_auths WHERE id = %s",
+        (sub["sip_username"],),
+    ).fetchone()
+    if auth_row and auth_row["password"]:
+        sip_password = auth_row["password"]
+        sip_realm = auth_row["realm"] or settings.sip_domain
+    else:
+        sip_password = settings.sip_seed_passwords.get(acct)
+        sip_realm = settings.sip_domain
     if not sip_password:
         raise HTTPException(
             status_code=404,
-            detail=f"No local WebRTC SIP endpoint provisioned yet for account '{acct}'. Use lab accounts 1001, 1002, or 1003.",
+            detail=f"No WebRTC SIP endpoint provisioned for account '{acct}'.",
         )
 
     ws_host = (host or "localhost").split(":")[0].strip() or "localhost"
@@ -338,8 +420,8 @@ def get_sip_credentials(
     return {
         "sip_username": sub["sip_username"],
         "sip_password": sip_password,
-        "sip_domain": settings.sip_domain,
-        "sip_uri": f"sip:{sub['sip_username']}@{settings.sip_domain}",
+        "sip_domain": sip_realm,
+        "sip_uri": f"sip:{sub['sip_username']}@{sip_realm}",
         "wss_url": f"wss://{ws_host}:{settings.asterisk_wss_port}/ws",
         "ice_servers": [
             {"urls": f"stun:{ws_host}:3478"},

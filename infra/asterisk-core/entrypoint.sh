@@ -16,6 +16,17 @@ sed \
   -e "s|\${TRUNK_AUTH_PASS}|${TRUNK_AUTH_PASS}|g" \
   /opt/callhelper/pjsip.conf.tmpl > /etc/asterisk/pjsip.conf
 
+sed \
+  -e "s|\${POSTGRES_DB}|${POSTGRES_DB}|g" \
+  -e "s|\${POSTGRES_USER}|${POSTGRES_USER}|g" \
+  -e "s|\${POSTGRES_PASSWORD}|${POSTGRES_PASSWORD}|g" \
+  /opt/callhelper/odbc.ini.tmpl > /etc/odbc.ini
+
+sed \
+  -e "s|\${POSTGRES_USER}|${POSTGRES_USER}|g" \
+  -e "s|\${POSTGRES_PASSWORD}|${POSTGRES_PASSWORD}|g" \
+  /opt/callhelper/res_odbc.conf.tmpl > /etc/asterisk/res_odbc.conf
+
 # Make readable TLS cert copies in case Asterisk runs as non-root
 mkdir -p /tmp/certs
 cp /etc/asterisk/certs/localhost+lan.pem /tmp/certs/localhost+lan.pem
