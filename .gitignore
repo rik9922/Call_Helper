@@ -26,6 +26,7 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+offline-lan/.venv/
 .pytest_cache/
 
 # Node / Next.js / React Native
