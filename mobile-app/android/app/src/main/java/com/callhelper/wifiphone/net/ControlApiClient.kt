@@ -59,6 +59,62 @@ class ControlApiClient(private var serverHost: String) {
         }
     }
 
+    fun registerEd25519(accountCode: String, displayName: String, publicKeyB64: String): SubscriberInfo {
+        val body = JSONObject()
+            .put("account_code", accountCode.trim())
+            .put("display_name", displayName.trim().ifBlank { accountCode.trim() })
+            .put("ed25519_public_key", publicKeyB64)
+            .toString()
+            .toRequestBody(jsonType)
+        http.newCall(Request.Builder().url("${baseUrl()}/api/v1/auth/register").post(body).build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IllegalStateException("Ed25519 register failed (${resp.code}): $raw")
+            val obj = JSONObject(raw)
+            jwtToken = obj.getString("access_token")
+            val s = obj.getJSONObject("subscriber")
+            return SubscriberInfo(
+                id = s.getString("id"),
+                accountCode = s.getString("account_code"),
+                displayName = s.optString("display_name", s.getString("account_code")),
+                sipUsername = s.getString("sip_username"),
+            )
+        }
+    }
+
+    fun ed25519Challenge(identifier: String): String {
+        val body = JSONObject()
+            .put("identifier", identifier.trim())
+            .toString()
+            .toRequestBody(jsonType)
+        http.newCall(Request.Builder().url("${baseUrl()}/api/v1/auth/ed25519/challenge").post(body).build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IllegalStateException("Challenge failed (${resp.code}): $raw")
+            return JSONObject(raw).getString("nonce")
+        }
+    }
+
+    fun ed25519Verify(identifier: String, nonce: String, signatureB64: String): SubscriberInfo {
+        val body = JSONObject()
+            .put("identifier", identifier.trim())
+            .put("nonce", nonce)
+            .put("signature", signatureB64)
+            .toString()
+            .toRequestBody(jsonType)
+        http.newCall(Request.Builder().url("${baseUrl()}/api/v1/auth/ed25519/verify").post(body).build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IllegalStateException("Ed25519 verify failed (${resp.code}): $raw")
+            val obj = JSONObject(raw)
+            jwtToken = obj.getString("access_token")
+            val s = obj.getJSONObject("subscriber")
+            return SubscriberInfo(
+                id = s.getString("id"),
+                accountCode = s.getString("account_code"),
+                displayName = s.optString("display_name", s.getString("account_code")),
+                sipUsername = s.getString("sip_username"),
+            )
+        }
+    }
+
     fun getNumbers(): Pair<String, List<VirtualNumberItem>> {
         http.newCall(reqBuilder("/api/v1/numbers").get().build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
@@ -91,10 +147,9 @@ class ControlApiClient(private var serverHost: String) {
         }
     }
 
-    fun resolveRoute(target: String, caller: String): RoutePreview {
+    fun resolveRoute(target: String, _caller: String): RoutePreview {
         val tEnc = URLEncoder.encode(target.trim(), "UTF-8")
-        val cEnc = URLEncoder.encode(caller.trim(), "UTF-8")
-        http.newCall(reqBuilder("/api/v1/route/resolve?target=$tEnc&caller=$cEnc&log_cdr=false").get().build()).execute().use { resp ->
+        http.newCall(reqBuilder("/api/v1/route/preview?target=$tEnc").get().build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 return RoutePreview("ROUTE_BLOCKED_PSTN", 0.0)

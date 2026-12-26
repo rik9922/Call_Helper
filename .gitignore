@@ -4,6 +4,7 @@
 !.env.example
 *.properties
 !*.properties.example
+!mobile-app/android/gradle/wrapper/gradle-wrapper.properties
 
 # Local TLS certificates and private keys
 infra/certs/*.pem

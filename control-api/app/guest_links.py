@@ -209,13 +209,15 @@ def create_guest_link(
             id, aors, auth, context, disallow, allow,
             direct_media, rtp_symmetric, force_rport, rewrite_contact,
             webrtc, dtls_auto_generate_cert, trust_id_inbound, send_pai,
-            callerid, max_audio_streams, max_video_streams
+            callerid, max_audio_streams, max_video_streams,
+            rtp_timeout, rtp_timeout_hold, timers, timers_min_se, timers_sess_expires
         )
         VALUES (
             %s, %s, %s, 'from-guest', 'all', 'opus,ulaw,alaw',
             'no', 'yes', 'yes', 'yes',
             'yes', 'yes', 'yes', 'yes',
-            %s, 1, 0
+            %s, 1, 0,
+            30, 300, 'yes', 90, 1800
         )
         """,
         (guest_sip_user, guest_sip_user, guest_sip_user, f"Web Guest <{guest_sip_user}>"),

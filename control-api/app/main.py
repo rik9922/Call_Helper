@@ -41,10 +41,14 @@ from app.router_logic import (
     resolve_route,
 )
 from app.security import (
+    auth_ip_limiter,
     create_access_token,
     get_current_subscriber,
     hash_password,
+    login_failure_limiter,
     normalize_ed25519_public_key,
+    require_internal_token,
+    require_user_or_internal,
     verify_ed25519_signature,
     verify_password,
 )
@@ -85,15 +89,22 @@ def _provision_pjsip_realtime(
             id, aors, auth, context, disallow, allow,
             direct_media, rtp_symmetric, force_rport, rewrite_contact,
             webrtc, dtls_auto_generate_cert, trust_id_inbound, send_pai,
-            callerid, max_audio_streams, max_video_streams
+            callerid, max_audio_streams, max_video_streams,
+            rtp_timeout, rtp_timeout_hold, timers, timers_min_se, timers_sess_expires
         )
         VALUES (
             %s, %s, %s, 'from-internal', 'all', 'opus,ulaw,alaw',
             'no', 'yes', 'yes', 'yes',
             'yes', 'yes', 'yes', 'yes',
-            %s, 1, 0
+            %s, 1, 0,
+            30, 300, 'yes', 90, 1800
         )
-        ON CONFLICT (id) DO NOTHING
+        ON CONFLICT (id) DO UPDATE
+            SET rtp_timeout = COALESCE(ps_endpoints.rtp_timeout, EXCLUDED.rtp_timeout),
+                rtp_timeout_hold = COALESCE(ps_endpoints.rtp_timeout_hold, EXCLUDED.rtp_timeout_hold),
+                timers = COALESCE(ps_endpoints.timers, EXCLUDED.timers),
+                timers_min_se = COALESCE(ps_endpoints.timers_min_se, EXCLUDED.timers_min_se),
+                timers_sess_expires = COALESCE(ps_endpoints.timers_sess_expires, EXCLUDED.timers_sess_expires)
         """,
         (account_code, account_code, account_code, f"{display_name} <{cid_num}>"),
     )
@@ -159,11 +170,16 @@ async def lifespan(_app: FastAPI):
         close_pool()
 
 
+_boot_settings = get_settings()
+
 app = FastAPI(
     title="Call_Helper Control API",
     version="0.2.0",
     description="SIM-less auth (zero SMS OTP), multi-number pooling, Private ENUM smart routing, and CDR cost tracking.",
     lifespan=lifespan,
+    docs_url="/docs" if _boot_settings.enable_docs else None,
+    redoc_url="/redoc" if _boot_settings.enable_docs else None,
+    openapi_url="/openapi.json" if _boot_settings.enable_docs else None,
 )
 
 app.add_middleware(
@@ -293,11 +309,34 @@ def _find_subscriber_by_identifier(conn: Connection, identifier: str) -> dict[st
     ).fetchone()
 
 
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _subscriber_owns_cdr(conn: Connection, sub: dict[str, Any], cdr_row: dict[str, Any]) -> bool:
+    """Verify whether the authenticated subscriber owns a CDR row (caller or callee side)."""
+    acct_set = {sub["account_code"], sub["sip_username"], f"{sub['account_code']}-sip"}
+    if cdr_row.get("caller_account") in acct_set or cdr_row.get("callee_normalized") in acct_set:
+        return True
+    num_rows = conn.execute(
+        "SELECT number_e164 FROM virtual_numbers WHERE subscriber_id = %s",
+        (sub["id"],),
+    ).fetchall()
+    owned_numbers = {r["number_e164"] for r in num_rows}
+    if cdr_row.get("caller_cli") in owned_numbers or cdr_row.get("callee_normalized") in owned_numbers:
+        return True
+    return False
+
+
 # -------------------- SIM-less Auth Endpoints --------------------
 
 
 @app.post("/api/v1/auth/register", status_code=status.HTTP_201_CREATED)
-def register(payload: RegisterRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def register(payload: RegisterRequest, request: Request, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    auth_ip_limiter.check(f"reg:{_client_ip(request)}")
     if not payload.password and not payload.ed25519_public_key:
         raise HTTPException(
             status_code=400,
@@ -362,10 +401,17 @@ def register(payload: RegisterRequest, conn: Connection = Depends(get_conn)) -> 
 
 
 @app.post("/api/v1/auth/login")
-def login(payload: LoginRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def login(payload: LoginRequest, request: Request, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    ip = _client_ip(request)
+    acct_key = f"login_acct:{ip}:{payload.identifier.strip().lower()}"
+    login_failure_limiter.check(acct_key)
+
     sub = _find_subscriber_by_identifier(conn, payload.identifier)
     if sub is None or not verify_password(payload.password, sub["password_hash"]):
+        login_failure_limiter.record_failure(acct_key)
         raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    login_failure_limiter.clear(acct_key)
     token = create_access_token(sub)
     return {
         "access_token": token,
@@ -375,7 +421,8 @@ def login(payload: LoginRequest, conn: Connection = Depends(get_conn)) -> dict[s
 
 
 @app.post("/api/v1/auth/ed25519/challenge")
-def ed25519_challenge(payload: Ed25519ChallengeRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def ed25519_challenge(payload: Ed25519ChallengeRequest, request: Request, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    auth_ip_limiter.check(f"chal:{_client_ip(request)}")
     sub = _find_subscriber_by_identifier(conn, payload.identifier)
     if sub is None or not sub["ed25519_public_key"]:
         raise HTTPException(status_code=404, detail="No Ed25519-enabled subscriber found")
@@ -394,9 +441,14 @@ def ed25519_challenge(payload: Ed25519ChallengeRequest, conn: Connection = Depen
 
 
 @app.post("/api/v1/auth/ed25519/verify")
-def ed25519_verify(payload: Ed25519VerifyRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def ed25519_verify(payload: Ed25519VerifyRequest, request: Request, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    ip = _client_ip(request)
+    acct_key = f"ed_acct:{ip}:{payload.identifier.strip().lower()}"
+    login_failure_limiter.check(acct_key)
+
     sub = _find_subscriber_by_identifier(conn, payload.identifier)
     if sub is None or not sub["ed25519_public_key"]:
+        login_failure_limiter.record_failure(acct_key)
         raise HTTPException(status_code=401, detail="Invalid subscriber or missing Ed25519 key")
 
     with conn.transaction():
@@ -410,14 +462,18 @@ def ed25519_verify(payload: Ed25519VerifyRequest, conn: Connection = Depends(get
             (sub["id"], payload.nonce),
         ).fetchone()
         if chal is None or chal["used_at"] is not None:
+            login_failure_limiter.record_failure(acct_key)
             raise HTTPException(status_code=401, detail="Challenge nonce not found or already used")
         if chal["expires_at"] < datetime.now(timezone.utc):
+            login_failure_limiter.record_failure(acct_key)
             raise HTTPException(status_code=401, detail="Challenge nonce expired")
         if not verify_ed25519_signature(sub["ed25519_public_key"], payload.nonce, payload.signature):
+            login_failure_limiter.record_failure(acct_key)
             raise HTTPException(status_code=401, detail="Invalid Ed25519 signature")
 
         conn.execute("UPDATE auth_challenges SET used_at = NOW() WHERE id = %s", (chal["id"],))
 
+    login_failure_limiter.clear(acct_key)
     token = create_access_token(sub)
     return {
         "access_token": token,
@@ -692,7 +748,10 @@ def release_number(
 
 
 @app.get("/api/v1/numbers/pool")
-def get_pool_status(conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def get_pool_status(
+    _sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
     counts = conn.execute(
         """
         SELECT pool_status, COUNT(*)::int AS count
@@ -718,6 +777,7 @@ def get_pool_status(conn: Connection = Depends(get_conn)) -> dict[str, Any]:
 @app.post("/api/v1/numbers/pool/reclaim")
 def trigger_pool_reclaim(
     payload: ReclaimRequest,
+    _internal: None = Depends(require_internal_token),
     conn: Connection = Depends(get_conn),
 ) -> dict[str, Any]:
     settings = get_settings()
@@ -743,18 +803,31 @@ def trigger_pool_reclaim(
 
 
 @app.get("/api/v1/enum")
-def list_enum_records(conn: Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+def list_enum_records(
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> list[dict[str, Any]]:
+    own_sip_uri = f"sip:{sub['sip_username']}@{sub['sip_realm']}"
     return conn.execute(
         """
         SELECT id, number_e164, sip_uri, owner_type, priority, is_reachable, description, updated_at
         FROM private_enum_records
+        WHERE owner_type = 'peered_voip'
+           OR number_e164 IN (%s, %s)
+           OR sip_uri = %s
+           OR number_e164 IN (SELECT number_e164 FROM virtual_numbers WHERE subscriber_id = %s)
         ORDER BY owner_type, number_e164
-        """
+        """,
+        (sub["account_code"], sub["sip_username"], own_sip_uri, sub["id"]),
     ).fetchall()
 
 
 @app.post("/api/v1/enum", status_code=status.HTTP_201_CREATED)
-def upsert_enum_record(payload: EnumUpsertRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def upsert_enum_record(
+    payload: EnumUpsertRequest,
+    _internal: None = Depends(require_internal_token),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
     norm = normalize_number(payload.number)
     return conn.execute(
         """
@@ -774,7 +847,10 @@ def upsert_enum_record(payload: EnumUpsertRequest, conn: Connection = Depends(ge
 
 
 @app.get("/api/v1/trunk/status")
-def trunk_status(conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def trunk_status(
+    _actor: dict[str, Any] | None = Depends(require_user_or_internal),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
     """Return active outbound trunk mode and PSTN safety budget usage (zero secrets)."""
     settings = get_settings()
     used_sec = get_daily_real_pstn_used_seconds(conn)
@@ -792,6 +868,21 @@ def trunk_status(conn: Connection = Depends(get_conn)) -> dict[str, Any]:
     }
 
 
+@app.get("/api/v1/route/preview")
+def route_preview_get(
+    target: str = Query(..., min_length=1),
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    """Authenticated read-only route preview for dialpad badge (never writes CDRs)."""
+    with conn.transaction():
+        result = resolve_route(conn, target, sub["account_code"], None, None, False, asterisk_mode=False)
+    http_err = result.pop("_http_error", None)
+    if http_err:
+        raise HTTPException(status_code=http_err["status_code"], detail=http_err["detail"])
+    return result
+
+
 @app.get("/api/v1/route/resolve")
 def route_resolve_get(
     target: str = Query(..., min_length=1),
@@ -800,6 +891,7 @@ def route_resolve_get(
     call_id: str | None = Query(default=None),
     log_cdr: bool = Query(default=True),
     asterisk: bool = Query(default=False),
+    _internal: None = Depends(require_internal_token),
     conn: Connection = Depends(get_conn),
 ) -> dict[str, Any]:
     with conn.transaction():
@@ -811,7 +903,11 @@ def route_resolve_get(
 
 
 @app.post("/api/v1/route/resolve")
-def route_resolve_post(payload: RouteResolveRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def route_resolve_post(
+    payload: RouteResolveRequest,
+    _internal: None = Depends(require_internal_token),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
     with conn.transaction():
         result = resolve_route(
             conn,
@@ -827,7 +923,7 @@ def route_resolve_post(payload: RouteResolveRequest, conn: Connection = Depends(
     return result
 
 
-# -------------------- Call Detail Records --------------------
+# -------------------- Call Detail Records (Row-Scoped User JWT) --------------------
 
 
 @app.get("/api/v1/cdrs")
@@ -841,22 +937,43 @@ def list_cdrs(
         "ROUTE_REAL_PSTN",
         "ROUTE_BLOCKED_PSTN",
     ] | None = Query(default=None),
+    sub: dict[str, Any] = Depends(get_current_subscriber),
     conn: Connection = Depends(get_conn),
 ) -> list[dict[str, Any]]:
+    acct = sub["account_code"]
+    sip_user = sub["sip_username"]
+    sip_alias = f"{acct}-sip"
+    sub_id = sub["id"]
     if route_decision:
         rows = conn.execute(
             """
             SELECT * FROM call_detail_records
             WHERE COALESCE(final_route, route_decision) = %s
+              AND (
+                  caller_account IN (%s, %s, %s)
+                  OR callee_normalized IN (%s, %s)
+                  OR caller_cli IN (SELECT number_e164 FROM virtual_numbers WHERE subscriber_id = %s)
+                  OR callee_normalized IN (SELECT number_e164 FROM virtual_numbers WHERE subscriber_id = %s)
+              )
             ORDER BY id DESC
             LIMIT %s
             """,
-            (route_decision, limit),
+            (route_decision, acct, sip_user, sip_alias, acct, sip_user, sub_id, sub_id, limit),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM call_detail_records ORDER BY id DESC LIMIT %s",
-            (limit,),
+            """
+            SELECT * FROM call_detail_records
+            WHERE (
+                  caller_account IN (%s, %s, %s)
+                  OR callee_normalized IN (%s, %s)
+                  OR caller_cli IN (SELECT number_e164 FROM virtual_numbers WHERE subscriber_id = %s)
+                  OR callee_normalized IN (SELECT number_e164 FROM virtual_numbers WHERE subscriber_id = %s)
+            )
+            ORDER BY id DESC
+            LIMIT %s
+            """,
+            (acct, sip_user, sip_alias, acct, sip_user, sub_id, sub_id, limit),
         ).fetchall()
     for r in rows:
         r["cost_per_min_inr"] = float(r["cost_per_min_inr"])
@@ -868,6 +985,7 @@ def list_cdrs(
 def get_cdr_by_call_id(
     call_id: str,
     optional: bool = Query(default=False),
+    sub: dict[str, Any] = Depends(get_current_subscriber),
     conn: Connection = Depends(get_conn),
 ) -> dict[str, Any] | None:
     row = conn.execute(
@@ -878,13 +996,19 @@ def get_cdr_by_call_id(
         if optional:
             return None
         raise HTTPException(status_code=404, detail=f"No CDR found for call_id={call_id}")
+    if not _subscriber_owns_cdr(conn, sub, row):
+        raise HTTPException(status_code=403, detail="Forbidden: CDR does not belong to authenticated subscriber")
     row["cost_per_min_inr"] = float(row["cost_per_min_inr"])
     row["estimated_cost_inr"] = float(row["estimated_cost_inr"])
     return row
 
 
 @app.post("/api/v1/cdrs/failover")
-def mark_cdr_failover(payload: CdrFailoverRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def mark_cdr_failover(
+    payload: CdrFailoverRequest,
+    _internal: None = Depends(require_internal_token),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
     with conn.transaction():
         updated = record_failover(
             conn,
@@ -900,87 +1024,12 @@ def mark_cdr_failover(payload: CdrFailoverRequest, conn: Connection = Depends(ge
     return updated
 
 
-# -------------------- Phase 7: Ephemeral 1-Tap Guest Call Links --------------------
-
-
-def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
-
-
-@app.post("/api/v1/guest-links", status_code=status.HTTP_201_CREATED)
-def api_create_guest_link(
-    payload: GuestLinkCreateRequest,
-    request: Request,
-    sub: dict[str, Any] = Depends(get_current_subscriber),
-    conn: Connection = Depends(get_conn),
-) -> dict[str, Any]:
-    settings = get_settings()
-    cli_row = conn.execute(
-        """
-        SELECT number_e164 FROM virtual_numbers
-        WHERE subscriber_id = %s AND is_default_cli = TRUE
-        LIMIT 1
-        """,
-        (sub["id"],),
-    ).fetchone()
-    caller_cli = cli_row["number_e164"] if cli_row else sub["account_code"]
-    host = payload.host or request.headers.get("host") or settings.host_lan_ip
-    with conn.transaction():
-        return create_guest_link(conn, sub, caller_cli, host, payload.ttl_seconds)
-
-
-@app.post("/api/v1/guest-links/cleanup")
-def api_cleanup_guest_links(conn: Connection = Depends(get_conn)) -> dict[str, Any]:
-    with conn.transaction():
-        cleaned = cleanup_expired_guest_links(conn)
-    return {"expired_cleaned_count": len(cleaned), "cleaned_users": cleaned}
-
-
-@app.get("/api/v1/guest-links/{token}")
-def api_get_guest_link(
-    token: str,
-    request: Request,
-    conn: Connection = Depends(get_conn),
-) -> dict[str, Any]:
-    guest_rate_limiter.check(_client_ip(request))
-    with conn.transaction():
-        return get_guest_link_public(conn, token)
-
-
-@app.post("/api/v1/guest-links/{token}/accept")
-def api_accept_guest_link(
-    token: str,
-    request: Request,
-    payload: GuestLinkAcceptRequest | None = None,
-    conn: Connection = Depends(get_conn),
-) -> dict[str, Any]:
-    guest_rate_limiter.check(_client_ip(request))
-    host = (payload.host if payload and payload.host else None) or request.headers.get("host") or "localhost"
-    with conn.transaction():
-        return accept_guest_link(conn, token, host)
-
-
-@app.post("/api/v1/guest-links/{token}/complete")
-def api_complete_guest_link(
-    token: str,
-    conn: Connection = Depends(get_conn),
-) -> dict[str, Any]:
-    with conn.transaction():
-        row = complete_guest_link(conn, token=token)
-    if row is None:
-        raise HTTPException(status_code=404, detail="Guest call link not found")
-    return {
-        "token": row["token"],
-        "status": row["status"],
-        "guest_sip_user": row["guest_sip_user"],
-    }
-
-
 @app.post("/api/v1/cdrs/complete")
-def finalize_cdr(payload: CdrCompleteRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def finalize_cdr(
+    payload: CdrCompleteRequest,
+    _internal: None = Depends(require_internal_token),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
     with conn.transaction():
         updated = complete_cdr(conn, payload.call_id, payload.disposition, payload.duration_sec, payload.billsec)
     if updated is None:
@@ -993,13 +1042,6 @@ def finalize_cdr(payload: CdrCompleteRequest, conn: Connection = Depends(get_con
 # -------------------- Phase 7: Ephemeral 1-Tap Guest Call Links --------------------
 
 
-def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
-
-
 @app.post("/api/v1/guest-links", status_code=status.HTTP_201_CREATED)
 def api_create_guest_link(
     payload: GuestLinkCreateRequest,
@@ -1023,7 +1065,10 @@ def api_create_guest_link(
 
 
 @app.post("/api/v1/guest-links/cleanup")
-def api_cleanup_guest_links(conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def api_cleanup_guest_links(
+    _internal: None = Depends(require_internal_token),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
     with conn.transaction():
         cleaned = cleanup_expired_guest_links(conn)
     return {"expired_cleaned_count": len(cleaned), "cleaned_users": cleaned}
@@ -1056,6 +1101,7 @@ def api_accept_guest_link(
 @app.post("/api/v1/guest-links/{token}/complete")
 def api_complete_guest_link(
     token: str,
+    _internal: None = Depends(require_internal_token),
     conn: Connection = Depends(get_conn),
 ) -> dict[str, Any]:
     with conn.transaction():

@@ -57,7 +57,7 @@ async function apiFetch<T>(path: string, options: RequestInit = {}, token?: stri
 export const api = {
   health: () => apiFetch<{ status: string; service: string }>("/control-health", {}, null),
 
-  getTrunkStatus: () => apiFetch<TrunkStatus>("/api/v1/trunk/status", {}, null),
+  getTrunkStatus: () => apiFetch<TrunkStatus>("/api/v1/trunk/status"),
 
   login: (identifier: string, password: string) =>
     apiFetch<{ access_token: string; subscriber: Subscriber }>(
@@ -124,10 +124,11 @@ export const api = {
       { method: "POST", body: JSON.stringify({ idle_minutes: idleMinutes }) }
     ),
 
-  resolveRoute: (target: string, caller?: string, logCdr = false) => {
-    const qs = new URLSearchParams({ target, log_cdr: String(logCdr) });
-    if (caller) qs.set("caller", caller);
-    return apiFetch<RouteResolution>(`/api/v1/route/resolve?${qs.toString()}`);
+  resolveRoute: (target: string, _caller?: string, _logCdr = false) => {
+    void _caller;
+    void _logCdr;
+    const qs = new URLSearchParams({ target });
+    return apiFetch<RouteResolution>(`/api/v1/route/preview?${qs.toString()}`);
   },
 
   getCdrs: (limit = 100, routeDecision?: RouteDecision) => {

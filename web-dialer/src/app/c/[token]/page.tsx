@@ -95,17 +95,10 @@ export default function GuestCallPage({
   }, []);
 
   const markCompleted = useCallback(async () => {
-    if (completedRef.current) return;
+    // Guest link completion and PJSIP Realtime cleanup are executed server-side
+    // by Asterisk's X-Internal-Token authenticated hangup callback (sub-cdr-complete).
     completedRef.current = true;
-    try {
-      await fetch(`/api/v1/guest-links/${encodeURIComponent(token)}/complete`, {
-        method: "POST",
-        keepalive: true,
-      });
-    } catch {
-      // Best-effort; Asterisk hangup callback also marks link COMPLETED and purges PJSIP rows
-    }
-  }, [token]);
+  }, []);
 
   useEffect(() => {
     window.__CALLHELPER_GUEST__ = { phase, statusText, guestSipUser, telemetry };

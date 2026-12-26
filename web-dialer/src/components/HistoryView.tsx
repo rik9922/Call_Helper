@@ -21,8 +21,19 @@ export function HistoryView() {
   }, [filter]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    let cancelled = false;
+    api
+      .getCdrs(100, filter === "ALL" ? undefined : filter)
+      .then((data) => {
+        if (!cancelled) setCdrs(data);
+      })
+      .catch(() => {
+        // Ignore transient fetch errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [filter]);
 
   const totalCalls = cdrs.length;
   const freeIpCalls = cdrs.filter((c) => {

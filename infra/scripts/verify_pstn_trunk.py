@@ -13,9 +13,23 @@ Checks:
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import subprocess
 import sys
 from urllib import request as url_request
+
+
+def load_internal_token() -> str:
+    env_tok = os.environ.get("INTERNAL_API_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    env_file = Path(__file__).resolve().parents[1] / ".env"
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            if line.startswith("INTERNAL_API_TOKEN="):
+                return line.split("=", 1)[1].strip()
+    return ""
 
 
 def run_docker_ast(cmd: str) -> tuple[int, str]:
@@ -105,7 +119,12 @@ def main() -> int:
 
     print("=== 1. Control API /api/v1/trunk/status ===")
     try:
-        with url_request.urlopen("http://127.0.0.1:8000/api/v1/trunk/status", timeout=3) as resp:
+        headers = {}
+        tok = load_internal_token()
+        if tok:
+            headers["X-Internal-Token"] = tok
+        req = url_request.Request("http://127.0.0.1:8000/api/v1/trunk/status", headers=headers)
+        with url_request.urlopen(req, timeout=3) as resp:
             status_data = json.loads(resp.read().decode("utf-8"))
         print(f"[PASS] {json.dumps(status_data)}")
     except Exception as exc:

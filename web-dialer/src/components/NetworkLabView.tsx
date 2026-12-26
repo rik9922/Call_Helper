@@ -32,7 +32,26 @@ export function NetworkLabView({ phone }: NetworkLabViewProps) {
   };
 
   useEffect(() => {
-    void loadLab();
+    let cancelled = false;
+    api
+      .health()
+      .then((h) => {
+        if (!cancelled) setApiStatus(h.status);
+      })
+      .catch(() => {
+        if (!cancelled) setApiStatus("unreachable");
+      });
+    api
+      .getEnum()
+      .then((rows) => {
+        if (!cancelled) setEnumRecords(rows);
+      })
+      .catch(() => {
+        // Ignore transient error
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleAddEnum = async (e: React.FormEvent) => {
@@ -168,7 +187,12 @@ export function NetworkLabView({ phone }: NetworkLabViewProps) {
       </section>
 
       <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
-        <h2 className="text-sm font-semibold text-slate-900 mb-4">Private ENUM / Peered IP Registry</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <h2 className="text-sm font-semibold text-slate-900">Private ENUM / Peered IP Registry (Read-Only)</h2>
+          <span className="text-[11px] font-medium text-slate-500 bg-slate-100 px-2.5 py-0.5 rounded-full">
+            Writes require X-Internal-Token
+          </span>
+        </div>
         <form onSubmit={handleAddEnum} className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
           <input
             type="text"

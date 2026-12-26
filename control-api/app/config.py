@@ -19,6 +19,12 @@ class Settings:
         self.jwt_algorithm: str = "HS256"
         self.jwt_expire_minutes: int = int(os.environ.get("JWT_EXPIRE_MINUTES", "60"))
         self.challenge_ttl_seconds: int = int(os.environ.get("CHALLENGE_TTL_SECONDS", "120"))
+        self.internal_api_token: str = os.environ.get("INTERNAL_API_TOKEN", "").strip()
+        self.enable_docs: bool = os.environ.get("CONTROL_API_ENABLE_DOCS", "false").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         self.sip_domain: str = os.environ.get("SIP_DOMAIN", "callhelper.local")
         self.mock_carrier_trunk: str = os.environ.get("MOCK_CARRIER_TRUNK", "kamailio-trunk")
         self.mock_carrier_rate_per_min_inr: Decimal = Decimal(
@@ -83,3 +89,8 @@ def get_settings() -> Settings:
     if _settings is None:
         _settings = Settings()
     return _settings
+
+
+def reset_settings() -> None:
+    global _settings
+    _settings = None

@@ -58,7 +58,7 @@ def _cleanup_creator_and_links(acct: str):
             conn.execute("DELETE FROM subscribers WHERE account_code = %s", (acct,))
 
 
-def test_guest_link_create_accept_single_use_and_hangup_cleanup(client: TestClient):
+def test_guest_link_create_accept_single_use_and_hangup_cleanup(client: TestClient, internal_headers):
     acct, jwt_token = _create_temp_creator(client)
     try:
         headers = {"Authorization": f"Bearer {jwt_token}"}
@@ -100,18 +100,19 @@ def test_guest_link_create_accept_single_use_and_hangup_cleanup(client: TestClie
 
         # 5. Guest destination lock: allowed for creator_account, blocked for carrier numbers
         cid = f"pytest-guest-{uuid.uuid4().hex[:8]}"
-        rt_ok = client.get("/api/v1/route/resolve", params={"target": acct, "caller": guest_user, "call_id": cid})
+        rt_ok = client.get("/api/v1/route/resolve", headers=internal_headers, params={"target": acct, "caller": guest_user, "call_id": cid})
         assert rt_ok.status_code == 200
         assert rt_ok.json()["route_decision"] == "ROUTE_GUEST_WEB_IP"
         assert rt_ok.json()["cost_per_min_inr"] == 0.0
 
-        rt_blocked = client.get("/api/v1/route/resolve", params={"target": "+919999000001", "caller": guest_user})
+        rt_blocked = client.get("/api/v1/route/resolve", headers=internal_headers, params={"target": "+919999000001", "caller": guest_user})
         assert rt_blocked.status_code == 200
         assert rt_blocked.json()["route_decision"] == "ROUTE_GUEST_DENIED"
 
         # 6. Call hangup via /api/v1/cdrs/complete marks link COMPLETED & purges Realtime rows
         fin = client.post(
             "/api/v1/cdrs/complete",
+            headers=internal_headers,
             json={"call_id": cid, "disposition": "ANSWERED", "duration_sec": 6, "billsec": 5},
         )
         assert fin.status_code == 200
@@ -129,7 +130,7 @@ def test_guest_link_create_accept_single_use_and_hangup_cleanup(client: TestClie
         _cleanup_creator_and_links(acct)
 
 
-def test_guest_link_ttl_expiry_cleanup(client: TestClient):
+def test_guest_link_ttl_expiry_cleanup(client: TestClient, internal_headers):
     acct, jwt_token = _create_temp_creator(client)
     try:
         created = client.post("/api/v1/guest-links", headers={"Authorization": f"Bearer {jwt_token}"}, json={"host": "localhost"})
@@ -143,7 +144,7 @@ def test_guest_link_ttl_expiry_cleanup(client: TestClient):
             with conn.transaction():
                 conn.execute("UPDATE guest_call_links SET expires_at = NOW() - INTERVAL '1 minute' WHERE token = %s", (token,))
 
-        cl = client.post("/api/v1/guest-links/cleanup")
+        cl = client.post("/api/v1/guest-links/cleanup", headers=internal_headers)
         assert cl.status_code == 200
         assert guest_user in cl.json()["cleaned_users"]
 

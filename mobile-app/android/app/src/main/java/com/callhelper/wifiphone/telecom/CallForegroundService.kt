@@ -17,11 +17,14 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.ServiceCompat
+import com.callhelper.wifiphone.BuildConfig
 import com.callhelper.wifiphone.CallHelperApp
 import com.callhelper.wifiphone.net.CallPhase
 import com.callhelper.wifiphone.net.ControlApiClient
+import com.callhelper.wifiphone.net.KeystoreEd25519
 import com.callhelper.wifiphone.net.PhoneUiState
 import com.callhelper.wifiphone.net.SipCredentials
+import com.callhelper.wifiphone.net.SubscriberInfo
 import com.callhelper.wifiphone.sip.SipWssClient
 import com.callhelper.wifiphone.ui.IncomingCallActivity
 import com.callhelper.wifiphone.ui.MainActivity
@@ -74,13 +77,16 @@ class CallForegroundService : Service(), SipWssClient.Listener {
 
     override fun onCreate() {
         super.onCreate()
-        apiClient = ControlApiClient(_uiState.value.serverHost)
+        val savedHost = getSharedPreferences("callhelper_prefs", Context.MODE_PRIVATE)
+            .getString("server_host", "")
+            .orEmpty()
+        apiClient = ControlApiClient(savedHost)
+        _uiState.update { it.copy(serverHost = savedHost) }
         webrtc = WebRtcAudioEngine(this)
         telecom = CallTelecomManager(this)
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        @Suppress("DEPRECATION")
         wakeLock = pm.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+            PowerManager.PARTIAL_WAKE_LOCK,
             "callhelper:ring_wakelock"
         )
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -105,9 +111,17 @@ class CallForegroundService : Service(), SipWssClient.Listener {
             ACTION_DECLINE -> declineIncoming()
             ACTION_HANGUP -> hangupCall()
             ACTION_AUTO_LOGIN -> {
-                val host = intent.getStringExtra("server_host") ?: "192.168.1.38"
-                val acct = intent.getStringExtra("account") ?: return START_STICKY
-                val pass = intent.getStringExtra("password") ?: return START_STICKY
+                if (!BuildConfig.DEBUG) {
+                    Log.w(TAG, "Ignoring ACTION_AUTO_LOGIN in non-debug build")
+                    return START_STICKY
+                }
+                val host = intent.getStringExtra("server_host")?.trim().orEmpty()
+                val acct = intent.getStringExtra("account")?.trim().orEmpty()
+                val pass = intent.getStringExtra("password").orEmpty()
+                if (host.isBlank() || acct.isBlank() || pass.isBlank()) {
+                    Log.w(TAG, "ACTION_AUTO_LOGIN missing required extras")
+                    return START_STICKY
+                }
                 serviceScope.launch {
                     try {
                         loginAndConnect(host, acct, pass)
@@ -144,15 +158,17 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         _uiState.update { it.copy(serverHost = host) }
     }
 
-    suspend fun loginAndConnect(host: String, identifier: String, password: String) {
-        apiClient.setHost(host)
-        val sub = apiClient.login(identifier, password)
+    private suspend fun finishConnectAfterAuth(host: String, sub: SubscriberInfo) {
+        getSharedPreferences("callhelper_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString("server_host", host.trim())
+            .apply()
         val (activeCli, nums) = apiClient.getNumbers()
         val creds = apiClient.getSipCredentials()
         currentCreds = creds
         _uiState.update {
             it.copy(
-                serverHost = host,
+                serverHost = host.trim(),
                 isLoggedIn = true,
                 subscriber = sub,
                 numbers = nums,
@@ -162,6 +178,27 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         }
         sipClient?.disconnect()
         sipClient = SipWssClient(creds, this).also { it.connect() }
+    }
+
+    suspend fun loginAndConnect(host: String, identifier: String, password: String) {
+        apiClient.setHost(host)
+        val sub = apiClient.login(identifier, password)
+        finishConnectAfterAuth(host, sub)
+    }
+
+    suspend fun loginWithEd25519(host: String, identifier: String) {
+        apiClient.setHost(host)
+        val nonce = apiClient.ed25519Challenge(identifier)
+        val sig = KeystoreEd25519.signNonceBase64(this, nonce)
+        val sub = apiClient.ed25519Verify(identifier, nonce, sig)
+        finishConnectAfterAuth(host, sub)
+    }
+
+    suspend fun registerWithEd25519(host: String, accountCode: String, displayName: String) {
+        apiClient.setHost(host)
+        val pubB64 = KeystoreEd25519.publicKeyBase64(this)
+        val sub = apiClient.registerEd25519(accountCode, displayName, pubB64)
+        finishConnectAfterAuth(host, sub)
     }
 
     suspend fun switchCli(numberId: String) {
@@ -282,8 +319,8 @@ class CallForegroundService : Service(), SipWssClient.Listener {
                 lastEvent = "Incoming call from $fromParty",
             )
         }
-        // Wake CPU/screen FIRST so locked SIM-less phones illuminate in < 1 second
-        if (!wakeLock.isHeld) wakeLock.acquire(35_000L)
+        // Hold a timed PARTIAL_WAKE_LOCK while Notification.CallStyle + fullScreenIntent wakes the screen
+        if (!wakeLock.isHeld) wakeLock.acquire(30_000L)
         wifiLock?.acquire()
         val fullIntent = Intent(this, IncomingCallActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP

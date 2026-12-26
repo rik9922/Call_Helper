@@ -195,7 +195,11 @@ async function main() {
     const deadlineOnline = Date.now() + 15000;
     let routeA = null;
     while (Date.now() < deadlineOnline) {
-      routeA = await (await fetch(`${API_URL}/api/v1/route/resolve?target=%2B918000001002&caller=1001&log_cdr=false`)).json();
+      routeA = await (
+        await fetch(`${API_URL}/api/v1/route/resolve?target=%2B918000001002&caller=1001&log_cdr=false`, {
+          headers: { "X-Internal-Token": env.INTERNAL_API_TOKEN },
+        })
+      ).json();
       if (routeA.ip_online === true) break;
       await new Promise((r) => setTimeout(r, 500));
     }
@@ -251,7 +255,11 @@ async function main() {
     while (Date.now() < deadlineOffline) {
       const contacts = getAsteriskContacts();
       const has1002Avail = /^\s*Contact:\s+1002\/.*Avail/m.test(contacts);
-      routeB = await (await fetch(`${API_URL}/api/v1/route/resolve?target=%2B918000001002&caller=1001&log_cdr=false`)).json();
+      routeB = await (
+        await fetch(`${API_URL}/api/v1/route/resolve?target=%2B918000001002&caller=1001&log_cdr=false`, {
+          headers: { "X-Internal-Token": env.INTERNAL_API_TOKEN },
+        })
+      ).json();
       if (!has1002Avail && routeB.ip_online === false) break;
       await new Promise((r) => setTimeout(r, 500));
     }

@@ -280,7 +280,11 @@ async function main() {
     if (!endpointsOut.includes("Endpoint:  1004/")) {
       throw new Error(`Asterisk Realtime did not display 1004 without restart:\n${endpointsOut}`);
     }
-    console.log("[PASS] Asterisk PJSIP Realtime shows Endpoint 1004 LIVE with ZERO restart!");
+    const rtCols = runPsql("SELECT COALESCE(rtp_timeout::text,'') || '|' || COALESCE(rtp_timeout_hold::text,'') || '|' || COALESCE(timers,'') FROM ps_endpoints WHERE id='1004';").trim();
+    if (!rtCols.includes("30|300|yes")) {
+      throw new Error(`Expected 1004 ps_endpoints rtp_timeout=30, rtp_timeout_hold=300, timers=yes, got: ${rtCols}`);
+    }
+    console.log("[PASS] Asterisk PJSIP Realtime shows Endpoint 1004 LIVE with ZERO restart (rtp_timeout=30, rtp_timeout_hold=300, timers=yes)!");
 
     const ctxC = await browser.newContext({ ignoreHTTPSErrors: false, permissions: ["microphone"] });
     const pageC = await ctxC.newPage();

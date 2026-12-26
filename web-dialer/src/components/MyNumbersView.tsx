@@ -30,7 +30,18 @@ export function MyNumbersView({ numbers, activeCli, onRefresh, onSwitchCli }: My
   };
 
   useEffect(() => {
-    void loadPool();
+    let cancelled = false;
+    api
+      .getPool()
+      .then((p) => {
+        if (!cancelled) setPool(p);
+      })
+      .catch(() => {
+        // Ignore transient error
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [numbers]);
 
   const handleClaim = async (e: React.FormEvent) => {
@@ -110,9 +121,10 @@ export function MyNumbersView({ numbers, activeCli, onRefresh, onSwitchCli }: My
             type="button"
             disabled={busy}
             onClick={() => void handleReclaim()}
+            title="Requires X-Internal-Token admin access (blocked from browser proxy)"
             className="px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-lg hover:bg-slate-50 flex items-center gap-1.5 text-slate-700"
           >
-            <RefreshCw className="w-3.5 h-3.5" /> Reclaim Idle DIDs
+            <RefreshCw className="w-3.5 h-3.5" /> Reclaim Idle DIDs (Admin)
           </button>
         </div>
 

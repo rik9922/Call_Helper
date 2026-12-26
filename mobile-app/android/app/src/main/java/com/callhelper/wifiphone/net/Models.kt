@@ -56,7 +56,7 @@ data class CallStatsSnapshot(
 )
 
 data class PhoneUiState(
-    val serverHost: String = "192.168.1.38",
+    val serverHost: String = "",
     val isLoggedIn: Boolean = false,
     val subscriber: SubscriberInfo? = null,
     val numbers: List<VirtualNumberItem> = emptyList(),

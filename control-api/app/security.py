@@ -1,25 +1,97 @@
-"""SIM-less authentication helpers: scrypt password hashing, Ed25519 verification, and JWT."""
+"""SIM-less authentication helpers: scrypt password hashing, Ed25519 verification, JWT, internal token, and rate limiters."""
 
 from __future__ import annotations
 
 import base64
+from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import secrets
-from datetime import datetime, timedelta, timezone
+import threading
+import time
 from typing import Any
 
-import jwt
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+import jwt
 from psycopg import Connection
 
 from app.config import get_settings
 from app.db import get_conn
 
 _bearer = HTTPBearer(auto_error=False)
+
+
+class AuthFailureRateLimiter:
+    """Thread-safe sliding-window failure limiter (returns HTTP 429 after max_failures)."""
+
+    def __init__(self, max_failures: int = 5, window_seconds: int = 60, detail: str = "Too many failed login attempts. Try again later.") -> None:
+        self.max_failures = max_failures
+        self.window_seconds = window_seconds
+        self.detail = detail
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def _prune(self, dq: deque[float], now: float) -> None:
+        cutoff = now - self.window_seconds
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+
+    def check(self, key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            dq = self._hits[key]
+            self._prune(dq, now)
+            if len(dq) >= self.max_failures:
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=self.detail)
+
+    def record_failure(self, key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            dq = self._hits[key]
+            self._prune(dq, now)
+            dq.append(now)
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._hits.pop(key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+class RequestRateLimiter:
+    """Thread-safe per-key sliding-window request limiter."""
+
+    def __init__(self, max_requests: int = 30, window_seconds: int = 60, detail: str = "Too many requests. Try again later.") -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self.detail = detail
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def check(self, key: str) -> None:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            dq = self._hits[key]
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= self.max_requests:
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=self.detail)
+            dq.append(now)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+login_failure_limiter = AuthFailureRateLimiter(max_failures=5, window_seconds=60)
+auth_ip_limiter = RequestRateLimiter(max_requests=30, window_seconds=60)
 
 
 def hash_password(password: str) -> str:
@@ -49,7 +121,6 @@ def normalize_ed25519_public_key(pub_key_b64: str) -> str:
         raise HTTPException(status_code=400, detail="Invalid base64 Ed25519 public key") from exc
     if len(raw) != 32:
         raise HTTPException(status_code=400, detail="Ed25519 public key must be exactly 32 raw bytes")
-    # Ensure key bytes construct a valid Ed25519 key
     Ed25519PublicKey.from_public_bytes(raw)
     return base64.b64encode(raw).decode("ascii")
 
@@ -78,6 +149,18 @@ def create_access_token(subscriber: dict[str, Any]) -> str:
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
+def require_internal_token(request: Request) -> None:
+    """Verify X-Internal-Token header using constant-time hmac.compare_digest."""
+    settings = get_settings()
+    expected = settings.internal_api_token
+    provided = request.headers.get("x-internal-token", "")
+    if not expected or not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid internal API token",
+        )
+
+
 def get_current_subscriber(
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
     conn: Connection = Depends(get_conn),
@@ -94,7 +177,7 @@ def get_current_subscriber(
     row = conn.execute(
         """
         SELECT id, account_code, display_name, email, sip_username, sip_realm,
-               auth_method, ed25519_public_key, is_active, created_at
+               auth_method, ed25519_public_key, fallback_pstn_number, is_active, created_at
         FROM subscribers
         WHERE id = %s AND is_active = TRUE
         """,
@@ -103,3 +186,16 @@ def get_current_subscriber(
     if row is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Subscriber not found or inactive")
     return row
+
+
+def require_user_or_internal(
+    request: Request,
+    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any] | None:
+    """Accept either a valid User JWT or a valid X-Internal-Token (never unauthenticated)."""
+    settings = get_settings()
+    provided = request.headers.get("x-internal-token", "")
+    if settings.internal_api_token and provided and hmac.compare_digest(provided, settings.internal_api_token):
+        return None
+    return get_current_subscriber(creds, conn)

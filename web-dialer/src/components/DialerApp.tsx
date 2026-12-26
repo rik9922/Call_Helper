@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BarChart3,
   Hash,
@@ -37,17 +37,15 @@ export function DialerApp() {
   const [trunkStatus, setTrunkStatus] = useState<TrunkStatus | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("dialer");
 
-  useEffect(() => {
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const phone = useSipPhone(sipCreds, remoteAudioRef);
+
+  const loadAccountData = useCallback(async (sub: Subscriber) => {
+    setSubscriber(sub);
     api
       .getTrunkStatus()
       .then(setTrunkStatus)
       .catch(() => setTrunkStatus(null));
-  }, []);
-
-  const phone = useSipPhone(sipCreds);
-
-  const loadAccountData = useCallback(async (sub: Subscriber) => {
-    setSubscriber(sub);
     try {
       const nums = await api.getNumbers();
       setNumbers(nums.numbers);
@@ -68,19 +66,33 @@ export function DialerApp() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     const token = getStoredToken();
     if (!token) {
-      setHydrated(true);
-      return;
+      queueMicrotask(() => {
+        if (!cancelled) setHydrated(true);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
     api
       .me()
-      .then((sub) => loadAccountData(sub))
-      .catch(() => {
-        setStoredToken(null);
-        setSubscriber(null);
+      .then((sub) => {
+        if (!cancelled) return loadAccountData(sub);
       })
-      .finally(() => setHydrated(true));
+      .catch(() => {
+        if (!cancelled) {
+          setStoredToken(null);
+          setSubscriber(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setHydrated(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [loadAccountData]);
 
   const handleRefreshNumbers = useCallback(async () => {
@@ -129,7 +141,7 @@ export function DialerApp() {
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col md:flex-row">
       {/* Hidden WebRTC remote audio output */}
-      <audio ref={phone.remoteAudioRef} autoPlay playsInline className="hidden" />
+      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
       {/* Left-hand Navigation Sidebar */}
       <aside className="w-full md:w-64 shrink-0 bg-white border-b md:border-b-0 md:border-r border-slate-200 flex flex-col">

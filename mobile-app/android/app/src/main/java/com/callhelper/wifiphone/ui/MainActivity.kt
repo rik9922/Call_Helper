@@ -8,6 +8,10 @@ import android.content.ServiceConnection
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.util.Log
+import androidx.lifecycle.lifecycleScope
+import com.callhelper.wifiphone.BuildConfig
+import com.callhelper.wifiphone.net.ControlApiClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -45,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -96,6 +101,28 @@ class MainActivity : ComponentActivity() {
         startForegroundService(svcIntent)
         bindService(svcIntent, connection, Context.BIND_AUTO_CREATE)
 
+        if (BuildConfig.DEBUG) {
+            val dbgHost = intent?.getStringExtra("debug_ed25519_host")?.trim().orEmpty()
+            val dbgAcct = intent?.getStringExtra("debug_ed25519_acct")?.trim().orEmpty()
+            if (dbgHost.isNotBlank() && dbgAcct.isNotBlank()) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val api = ControlApiClient(dbgHost)
+                        val pubB64 = KeystoreEd25519.publicKeyBase64(this@MainActivity)
+                        val fp = KeystoreEd25519.sha256Fingerprint(this@MainActivity)
+                        api.registerEd25519(dbgAcct, "Android Ed25519 Probe", pubB64)
+                        val nonce = api.ed25519Challenge(dbgAcct)
+                        val sig = KeystoreEd25519.signNonceBase64(this@MainActivity, nonce)
+                        val sub = api.ed25519Verify(dbgAcct, nonce, sig)
+                        val creds = api.getSipCredentials()
+                        Log.i("CallHelperEd25519", "ED25519_E2E_PASS acct=${sub.accountCode} sha256=$fp sip=${creds.sipUsername}")
+                    }.onFailure { err ->
+                        Log.e("CallHelperEd25519", "ED25519_E2E_FAIL ${err.message}", err)
+                    }
+                }
+            }
+        }
+
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFFF8FAFC)) {
@@ -134,9 +161,19 @@ private fun CallHelperScreen(service: CallForegroundService) {
         LoginView(
             defaultHost = state.serverHost,
             statusEvent = state.lastEvent,
-            onLogin = { host, id, pw ->
+            onPasswordLogin = { host, id, pw ->
                 scope.launch(Dispatchers.IO) {
-                    service.loginAndConnect(host, id, pw)
+                    runCatching { service.loginAndConnect(host, id, pw) }
+                }
+            },
+            onEd25519Login = { host, id ->
+                scope.launch(Dispatchers.IO) {
+                    runCatching { service.loginWithEd25519(host, id) }
+                }
+            },
+            onEd25519Register = { host, acct, name ->
+                scope.launch(Dispatchers.IO) {
+                    runCatching { service.registerWithEd25519(host, acct, name) }
                 }
             },
         )
@@ -149,15 +186,22 @@ private fun CallHelperScreen(service: CallForegroundService) {
 private fun LoginView(
     defaultHost: String,
     statusEvent: String,
-    onLogin: (String, String, String) -> Unit,
+    onPasswordLogin: (String, String, String) -> Unit,
+    onEd25519Login: (String, String) -> Unit,
+    onEd25519Register: (String, String, String) -> Unit,
 ) {
+    val context = LocalContext.current
     var host by remember { mutableStateOf(defaultHost) }
     var account by remember { mutableStateOf("1002") }
+    var displayName by remember { mutableStateOf("SIM-less Android") }
     var password by remember { mutableStateOf("") }
-    var keyFp by remember { mutableStateOf("") }
+    var useEd25519 by remember { mutableStateOf(false) }
+    var keyFp by remember { mutableStateOf("generating…") }
 
     LaunchedEffect(Unit) {
-        keyFp = runCatching { KeystoreEd25519.deviceFingerprint() }.getOrDefault("unavailable")
+        keyFp = withContext(Dispatchers.IO) {
+            runCatching { KeystoreEd25519.sha256Fingerprint(context) }.getOrDefault("unavailable")
+        }
     }
 
     Column(
@@ -177,6 +221,17 @@ private fun LoginView(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { useEd25519 = false },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(if (!useEd25519) "• Password" else "Password") }
+                    OutlinedButton(
+                        onClick = { useEd25519 = true },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(if (useEd25519) "• Ed25519 Key" else "Ed25519 Key") }
+                }
+
                 OutlinedTextField(
                     value = host,
                     onValueChange = { host = it },
@@ -191,24 +246,49 @@ private fun LoginView(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("Password") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    onClick = { onLogin(host, account, password) },
-                    enabled = account.isNotBlank() && password.isNotBlank(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Sign In & Register WSS")
+                if (!useEd25519) {
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("Password") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = { onPasswordLogin(host, account, password) },
+                        enabled = host.isNotBlank() && account.isNotBlank() && password.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Sign In & Register WSS")
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = displayName,
+                        onValueChange = { displayName = it },
+                        label = { Text("Display Name (for signup)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = { onEd25519Login(host, account) },
+                        enabled = host.isNotBlank() && account.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Sign In with Ed25519")
+                    }
+                    OutlinedButton(
+                        onClick = { onEd25519Register(host, account, displayName) },
+                        enabled = host.isNotBlank() && account.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Register Account with Ed25519")
+                    }
                 }
                 Text(
-                    "Android Keystore ID: $keyFp (Zero SMS / SIM required)",
+                    "Ed25519 SHA-256: $keyFp",
                     fontSize = 11.sp,
                     color = Color(0xFF64748B),
                     fontFamily = FontFamily.Monospace,

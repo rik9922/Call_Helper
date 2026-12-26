@@ -126,4 +126,4 @@ cp /etc/asterisk/certs/localhost+lan.pem /tmp/certs/localhost+lan.pem
 cp /etc/asterisk/certs/localhost+lan-key.pem /tmp/certs/localhost+lan-key.pem
 chmod 644 /tmp/certs/localhost+lan.pem /tmp/certs/localhost+lan-key.pem
 
-exec asterisk -f -vvvg
+exec asterisk -f -g

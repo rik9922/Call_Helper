@@ -51,7 +51,7 @@ export interface SipPhoneApi {
   isHeld: boolean;
   lastEvent: string;
   telemetry: WebRtcTelemetry;
-  remoteAudioRef: React.RefObject<HTMLAudioElement | null>;
+  setRemoteAudioEl?: (el: HTMLAudioElement | null) => void;
   placeCall: (target: string, activeCli: string) => Promise<void>;
   answerCall: () => Promise<void>;
   rejectCall: () => Promise<void>;
@@ -72,7 +72,10 @@ function getSdh(session: Session | null): Web.SessionDescriptionHandler | null {
   return null;
 }
 
-export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
+export function useSipPhone(
+  credentials: SipCredentials | null,
+  externalAudioRef?: React.RefObject<HTMLAudioElement | null>
+): SipPhoneApi {
   const [registrationStatus, setRegistrationStatus] = useState<RegistrationStatus>("DISCONNECTED");
   const [registrationError, setRegistrationError] = useState<string | null>(null);
   const [callPhase, setCallPhase] = useState<CallPhase>("IDLE");
@@ -86,12 +89,19 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
   const [iceTransportPolicy, setIceTransportPolicyState] = useState<IcePolicyMode>("all");
 
   useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(ICE_POLICY_STORAGE_KEY);
-      if (saved === "relay" || saved === "all") {
-        setIceTransportPolicyState(saved);
-      }
-    } catch {}
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      try {
+        const saved = window.localStorage.getItem(ICE_POLICY_STORAGE_KEY);
+        if (saved === "relay" || saved === "all") {
+          setIceTransportPolicyState(saved);
+        }
+      } catch {}
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const setIceTransportPolicy = useCallback((mode: IcePolicyMode) => {
@@ -102,7 +112,8 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
     setLastEvent(`ICE policy set to '${mode}'${mode === "relay" ? " (Forced Coturn TURN Relay)" : " (Direct P2P / Host)"}`);
   }, []);
 
-  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const internalAudioRef = useRef<HTMLAudioElement | null>(null);
+  const remoteAudioRef = externalAudioRef ?? internalAudioRef;
   const userAgentRef = useRef<UserAgent | null>(null);
   const registererRef = useRef<Registerer | null>(null);
   const sessionRef = useRef<Session | null>(null);
@@ -134,7 +145,7 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
     audioEl.play().catch(() => {
       // Autoplay may be deferred until user gesture in some browsers
     });
-  }, []);
+  }, [remoteAudioRef]);
 
   const sampleStats = useCallback(async (session: Session) => {
     const sdh = getSdh(session);
@@ -292,7 +303,7 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
     } catch {
       // PeerConnection may close mid-poll
     }
-  }, []);
+  }, [credentials]);
 
   const triggerIceRestartInternal = useCallback(async (session: Session) => {
     const sdh = getSdh(session);
@@ -384,7 +395,7 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
         }
       });
     },
-    [attachRemoteAudio, clearCallTimers, sampleStats, triggerIceRestartInternal]
+    [attachRemoteAudio, clearCallTimers, remoteAudioRef, sampleStats, triggerIceRestartInternal]
   );
 
   // Mirror state snapshot to window for Playwright E2E inspection
@@ -402,21 +413,24 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
 
   useEffect(() => {
     if (!credentials) {
-      setRegistrationStatus("DISCONNECTED");
       return;
     }
 
     const uri = UserAgent.makeURI(credentials.sip_uri);
     if (!uri) {
-      setRegistrationStatus("ERROR");
-      setRegistrationError("Invalid SIP URI");
+      queueMicrotask(() => {
+        setRegistrationStatus("ERROR");
+        setRegistrationError("Invalid SIP URI");
+      });
       return;
     }
 
     shouldBeConnectedRef.current = true;
     reconnectAttemptRef.current = 0;
-    setRegistrationStatus("CONNECTING");
-    setRegistrationError(null);
+    queueMicrotask(() => {
+      setRegistrationStatus("CONNECTING");
+      setRegistrationError(null);
+    });
 
     const ua = new UserAgent({
       uri,
@@ -695,9 +709,11 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
     }
   }, [triggerIceRestartInternal]);
 
+  const effectiveRegistrationStatus: RegistrationStatus = credentials ? registrationStatus : "DISCONNECTED";
+
   return {
-    registrationStatus,
-    registrationError,
+    registrationStatus: effectiveRegistrationStatus,
+    registrationError: credentials ? registrationError : null,
     wssUrl: credentials?.wss_url ?? "",
     iceServers: credentials?.ice_servers ?? [],
     iceTransportPolicy,
@@ -710,7 +726,6 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
     isHeld,
     lastEvent,
     telemetry,
-    remoteAudioRef,
     placeCall,
     answerCall,
     rejectCall,

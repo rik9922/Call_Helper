@@ -56,8 +56,8 @@ def real_sip_settings():
                         conn.execute("DELETE FROM call_detail_records WHERE call_id = %s", (cid,))
 
 
-def test_trunk_status_defaults_to_mock(client: TestClient):
-    res = client.get("/api/v1/trunk/status")
+def test_trunk_status_defaults_to_mock(client: TestClient, internal_headers):
+    res = client.get("/api/v1/trunk/status", headers=internal_headers)
     assert res.status_code == 200
     body = res.json()
     assert body["trunk_mode"] == "mock"
@@ -65,7 +65,7 @@ def test_trunk_status_defaults_to_mock(client: TestClient):
     assert body["daily_budget_minutes"] == 15
 
 
-def test_real_sip_blocks_non_allowlisted_number_with_403(client: TestClient, real_sip_settings):
+def test_real_sip_blocks_non_allowlisted_number_with_403(client: TestClient, real_sip_settings, internal_headers):
     _s, cids = real_sip_settings
     cid_api = f"pytest-blk-api-{uuid.uuid4().hex[:6]}"
     cid_ast = f"pytest-blk-ast-{uuid.uuid4().hex[:6]}"
@@ -73,6 +73,7 @@ def test_real_sip_blocks_non_allowlisted_number_with_403(client: TestClient, rea
 
     res = client.get(
         "/api/v1/route/resolve",
+        headers=internal_headers,
         params={"target": "+919876543210", "caller": "1001", "call_id": cid_api},
     )
     assert res.status_code == 403
@@ -92,6 +93,7 @@ def test_real_sip_blocks_non_allowlisted_number_with_403(client: TestClient, rea
     # Asterisk dialplan mode returns 200 JSON with ROUTE_BLOCKED_PSTN for Hangup(21)
     ast_res = client.get(
         "/api/v1/route/resolve",
+        headers=internal_headers,
         params={"target": "+919876543210", "caller": "1001", "call_id": cid_ast, "asterisk": "1"},
     )
     assert ast_res.status_code == 200
@@ -99,13 +101,14 @@ def test_real_sip_blocks_non_allowlisted_number_with_403(client: TestClient, rea
     assert ast_res.json()["block_code"] == "PSTN_NUMBER_NOT_ALLOWLISTED"
 
 
-def test_real_sip_allows_allowlisted_number_with_max_call_seconds(client: TestClient, real_sip_settings):
+def test_real_sip_allows_allowlisted_number_with_max_call_seconds(client: TestClient, real_sip_settings, internal_headers):
     _s, cids = real_sip_settings
     cid = f"pytest-real-ok-{uuid.uuid4().hex[:6]}"
     cids.append(cid)
 
     res = client.get(
         "/api/v1/route/resolve",
+        headers=internal_headers,
         params={"target": "9111222333", "caller": "1001", "call_id": cid},
     )
     assert res.status_code == 200, res.text
@@ -117,7 +120,7 @@ def test_real_sip_allows_allowlisted_number_with_max_call_seconds(client: TestCl
     assert body["max_call_seconds"] == 180
 
 
-def test_real_sip_daily_budget_circuit_breaker(client: TestClient, real_sip_settings):
+def test_real_sip_daily_budget_circuit_breaker(client: TestClient, real_sip_settings, internal_headers):
     s, cids = real_sip_settings
     s.pstn_daily_budget_minutes = 2  # 120s limit for test
     cid_seed = f"pytest-budget-seed-{uuid.uuid4().hex[:6]}"
@@ -144,6 +147,7 @@ def test_real_sip_daily_budget_circuit_breaker(client: TestClient, real_sip_sett
 
     res = client.get(
         "/api/v1/route/resolve",
+        headers=internal_headers,
         params={"target": "+919111222333", "caller": "1001", "call_id": cid_over},
     )
     assert res.status_code == 403

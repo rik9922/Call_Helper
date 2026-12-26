@@ -133,7 +133,7 @@ def test_simless_ed25519_keypair_signup_and_challenge_login(client: TestClient, 
     assert replay.status_code == 401
 
 
-def test_multi_number_assignment_caller_id_switch_and_pool_reclaim(client: TestClient, cleanup_registry):
+def test_multi_number_assignment_caller_id_switch_and_pool_reclaim(client: TestClient, cleanup_registry, internal_headers):
     suffix = uuid.uuid4().hex[:6]
     acct = f"mn_{suffix}"
     cleanup_registry["accounts"].append(acct)
@@ -175,7 +175,7 @@ def test_multi_number_assignment_caller_id_switch_and_pool_reclaim(client: TestC
     # Verify smart router picks up the switched active CLI automatically
     cid = f"pytest-cli-{suffix}"
     cleanup_registry["call_ids"].append(cid)
-    rt = client.get("/api/v1/route/resolve", params={"target": "1002", "caller": acct, "call_id": cid})
+    rt = client.get("/api/v1/route/resolve", headers=internal_headers, params={"target": "1002", "caller": acct, "call_id": cid})
     assert rt.status_code == 200
     assert rt.json()["resolved_cli"] == num_b
 
@@ -184,18 +184,18 @@ def test_multi_number_assignment_caller_id_switch_and_pool_reclaim(client: TestC
     with pool.connection() as conn:
         conn.execute("UPDATE virtual_numbers SET pool_status = 'idle' WHERE number_e164 = %s", (num_a,))
 
-    rec = client.post("/api/v1/numbers/pool/reclaim", json={"idle_minutes": 60})
+    rec = client.post("/api/v1/numbers/pool/reclaim", headers=internal_headers, json={"idle_minutes": 60})
     assert rec.status_code == 200
     reclaimed_nums = [r["number_e164"] for r in rec.json()["reclaimed"]]
     assert num_a in reclaimed_nums
     assert num_b not in reclaimed_nums
 
-    pool_state = client.get("/api/v1/numbers/pool")
+    pool_state = client.get("/api/v1/numbers/pool", headers=headers)
     assert pool_state.status_code == 200
     assert pool_state.json()["summary"].get("available", 0) >= 1
 
 
-def test_smart_hybrid_router_enum_and_cdr_cost_logging(client: TestClient, cleanup_registry):
+def test_smart_hybrid_router_enum_and_cdr_cost_logging(client: TestClient, cleanup_registry, internal_headers):
     suffix = uuid.uuid4().hex[:6]
     cid_ip = f"pytest-ip-{suffix}"
     cid_peer = f"pytest-peer-{suffix}"
@@ -205,6 +205,7 @@ def test_smart_hybrid_router_enum_and_cdr_cost_logging(client: TestClient, clean
     # 1. Local internal extension -> ROUTE_FREE_IP (₹0.00/min)
     r_ip = client.get(
         "/api/v1/route/resolve",
+        headers=internal_headers,
         params={"target": "1002", "caller": "1001", "call_id": cid_ip},
     )
     assert r_ip.status_code == 200
@@ -216,6 +217,7 @@ def test_smart_hybrid_router_enum_and_cdr_cost_logging(client: TestClient, clean
     # 2. Simulated peered VoIP network number -> ROUTE_FREE_IP (₹0.00/min)
     r_peer = client.get(
         "/api/v1/route/resolve",
+        headers=internal_headers,
         params={"target": "+91-9800-000001", "caller": "1001", "call_id": cid_peer},
     )
     assert r_peer.status_code == 200
@@ -228,6 +230,7 @@ def test_smart_hybrid_router_enum_and_cdr_cost_logging(client: TestClient, clean
     # 3. Unregistered mobile number on mock carrier -> ROUTE_MOCK_CARRIER + cost logged
     r_car = client.get(
         "/api/v1/route/resolve",
+        headers=internal_headers,
         params={"target": "9999000001", "caller": "1001", "call_id": cid_carrier},
     )
     assert r_car.status_code == 200
@@ -240,6 +243,7 @@ def test_smart_hybrid_router_enum_and_cdr_cost_logging(client: TestClient, clean
     # Finalize carrier call with 120s billed duration -> cost = 2 * rate
     fin = client.post(
         "/api/v1/cdrs/complete",
+        headers=internal_headers,
         json={"call_id": cid_carrier, "disposition": "ANSWERED", "duration_sec": 125, "billsec": 120},
     )
     assert fin.status_code == 200, fin.text
@@ -248,14 +252,19 @@ def test_smart_hybrid_router_enum_and_cdr_cost_logging(client: TestClient, clean
     assert fin_body["billsec"] == 120
     assert fin_body["estimated_cost_inr"] == pytest.approx(body_car["cost_per_min_inr"] * 2, rel=1e-4)
 
-    # Confirm both CDRs appear in /api/v1/cdrs
-    cdrs = client.get("/api/v1/cdrs", params={"limit": 20})
+    # Confirm caller 1001 sees their own CDRs via authenticated JWT
+    import os
+    login_1001 = client.post("/api/v1/auth/login", json={"identifier": "1001", "password": os.environ["SIP_PASS_1001"]})
+    assert login_1001.status_code == 200
+    hdrs_1001 = {"Authorization": f"Bearer {login_1001.json()['access_token']}"}
+    cdrs = client.get("/api/v1/cdrs", headers=hdrs_1001, params={"limit": 20})
     assert cdrs.status_code == 200
     ids = {row["call_id"] for row in cdrs.json()}
     assert {cid_ip, cid_peer, cid_carrier}.issubset(ids)
 
 
-def test_phase6_failover_resolution_and_cdr_recording(client: TestClient, cleanup_registry):
+def test_phase6_failover_resolution_and_cdr_recording(client: TestClient, cleanup_registry, internal_headers):
+    import os
     suffix = uuid.uuid4().hex[:6]
     cid_fo = f"pytest-fo-{suffix}"
     cleanup_registry["call_ids"].append(cid_fo)
@@ -263,6 +272,7 @@ def test_phase6_failover_resolution_and_cdr_recording(client: TestClient, cleanu
     # Resolve hybrid subscriber +918000001002 -> primary ROUTE_FREE_IP + fallback +919999000002
     r = client.get(
         "/api/v1/route/resolve",
+        headers=internal_headers,
         params={"target": "+918000001002", "caller": "1001", "call_id": cid_fo},
     )
     assert r.status_code == 200, r.text
@@ -276,6 +286,7 @@ def test_phase6_failover_resolution_and_cdr_recording(client: TestClient, cleanu
     # Simulate Asterisk triggering instant IP -> Carrier failover
     fo = client.post(
         "/api/v1/cdrs/failover",
+        headers=internal_headers,
         json={
             "call_id": cid_fo,
             "reason": "IP_OFFLINE_UNAVAILABLE",
@@ -292,6 +303,7 @@ def test_phase6_failover_resolution_and_cdr_recording(client: TestClient, cleanu
     # Finalize failover call with 60s billed -> pro-rata cost equals 1 min mock carrier rate
     fin = client.post(
         "/api/v1/cdrs/complete",
+        headers=internal_headers,
         json={"call_id": cid_fo, "disposition": "ANSWERED", "duration_sec": 62, "billsec": 60},
     )
     assert fin.status_code == 200, fin.text
@@ -299,7 +311,10 @@ def test_phase6_failover_resolution_and_cdr_recording(client: TestClient, cleanu
     assert fin_body["final_route"] == "ROUTE_FAILOVER_CARRIER"
     assert fin_body["estimated_cost_inr"] == pytest.approx(fin_body["cost_per_min_inr"], rel=1e-4)
 
-    # Confirm by-call-id endpoint returns exact record
-    by_id = client.get(f"/api/v1/cdrs/by-call-id/{cid_fo}")
+    # Confirm by-call-id endpoint returns exact record for authenticated owner
+    login_1001 = client.post("/api/v1/auth/login", json={"identifier": "1001", "password": os.environ["SIP_PASS_1001"]})
+    assert login_1001.status_code == 200
+    hdrs_1001 = {"Authorization": f"Bearer {login_1001.json()['access_token']}"}
+    by_id = client.get(f"/api/v1/cdrs/by-call-id/{cid_fo}", headers=hdrs_1001)
     assert by_id.status_code == 200
     assert by_id.json()["failover_reason"] == "IP_OFFLINE_UNAVAILABLE"
