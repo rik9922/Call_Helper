@@ -38,7 +38,21 @@ export type RouteDecision =
   | "ROUTE_FREE_IP"
   | "ROUTE_MOCK_CARRIER"
   | "ROUTE_FAILOVER_CARRIER"
-  | "ROUTE_GUEST_WEB_IP";
+  | "ROUTE_GUEST_WEB_IP"
+  | "ROUTE_REAL_PSTN"
+  | "ROUTE_BLOCKED_PSTN";
+
+export interface TrunkStatus {
+  trunk_mode: "mock" | "real_sip" | string;
+  real_sip_configured: boolean;
+  real_sip_transport: string;
+  allowlist_count: number;
+  max_call_seconds: number;
+  daily_budget_minutes: number;
+  daily_used_seconds: number;
+  daily_used_minutes: number;
+  budget_remaining_minutes: number;
+}
 
 export interface RouteReachability {
   online: boolean | null;

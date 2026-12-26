@@ -10,7 +10,7 @@ import {
   PhoneCall,
 } from "lucide-react";
 import { api, getStoredToken, setStoredToken } from "@/lib/api";
-import type { SipCredentials, Subscriber, VirtualNumber } from "@/lib/types";
+import type { SipCredentials, Subscriber, TrunkStatus, VirtualNumber } from "@/lib/types";
 import { useSipPhone } from "@/lib/useSipPhone";
 import { DialerView } from "./DialerView";
 import { HistoryView } from "./HistoryView";
@@ -34,7 +34,15 @@ export function DialerApp() {
   const [activeCli, setActiveCli] = useState<string>("");
   const [sipCreds, setSipCreds] = useState<SipCredentials | null>(null);
   const [sipCredError, setSipCredError] = useState<string | null>(null);
+  const [trunkStatus, setTrunkStatus] = useState<TrunkStatus | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("dialer");
+
+  useEffect(() => {
+    api
+      .getTrunkStatus()
+      .then(setTrunkStatus)
+      .catch(() => setTrunkStatus(null));
+  }, []);
 
   const phone = useSipPhone(sipCreds);
 
@@ -180,6 +188,20 @@ export function DialerApp() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {trunkStatus && (
+              <span
+                data-testid="trunk-status-badge"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-medium ${
+                  trunkStatus.trunk_mode === "real_sip"
+                    ? "bg-amber-50 text-amber-900 border-amber-300"
+                    : "bg-slate-100 text-slate-700 border-slate-200"
+                }`}
+              >
+                {trunkStatus.trunk_mode === "real_sip"
+                  ? "Trunk: Live PSTN (Allowlist Protected)"
+                  : "Trunk: Mock Carrier (₹0 Lab)"}
+              </span>
+            )}
             <span className="text-xs text-slate-600 bg-slate-100 px-2.5 py-1 rounded-full font-mono tabular-nums">
               CLI: {activeCli || subscriber.account_code}
             </span>

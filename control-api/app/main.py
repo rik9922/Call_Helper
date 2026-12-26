@@ -33,7 +33,13 @@ from app.numbering import (
     reclaim_idle_numbers,
     sync_enum_for_local_number,
 )
-from app.router_logic import complete_cdr, record_failover, resolve_route
+from app.router_logic import (
+    complete_cdr,
+    get_daily_real_pstn_used_seconds,
+    get_pstn_allowlist,
+    record_failover,
+    resolve_route,
+)
 from app.security import (
     create_access_token,
     get_current_subscriber,
@@ -767,6 +773,25 @@ def upsert_enum_record(payload: EnumUpsertRequest, conn: Connection = Depends(ge
     ).fetchone()
 
 
+@app.get("/api/v1/trunk/status")
+def trunk_status(conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    """Return active outbound trunk mode and PSTN safety budget usage (zero secrets)."""
+    settings = get_settings()
+    used_sec = get_daily_real_pstn_used_seconds(conn)
+    budget_sec = settings.pstn_daily_budget_minutes * 60
+    return {
+        "trunk_mode": settings.trunk_mode,
+        "real_sip_configured": bool(settings.real_sip_host),
+        "real_sip_transport": settings.real_sip_transport,
+        "allowlist_count": len(get_pstn_allowlist()),
+        "max_call_seconds": settings.pstn_max_call_seconds,
+        "daily_budget_minutes": settings.pstn_daily_budget_minutes,
+        "daily_used_seconds": used_sec,
+        "daily_used_minutes": round(used_sec / 60, 2),
+        "budget_remaining_minutes": round(max(0, budget_sec - used_sec) / 60, 2),
+    }
+
+
 @app.get("/api/v1/route/resolve")
 def route_resolve_get(
     target: str = Query(..., min_length=1),
@@ -774,16 +799,21 @@ def route_resolve_get(
     override_cli: str | None = Query(default=None),
     call_id: str | None = Query(default=None),
     log_cdr: bool = Query(default=True),
+    asterisk: bool = Query(default=False),
     conn: Connection = Depends(get_conn),
 ) -> dict[str, Any]:
     with conn.transaction():
-        return resolve_route(conn, target, caller, override_cli, call_id, log_cdr)
+        result = resolve_route(conn, target, caller, override_cli, call_id, log_cdr, asterisk_mode=asterisk)
+    http_err = result.pop("_http_error", None)
+    if http_err:
+        raise HTTPException(status_code=http_err["status_code"], detail=http_err["detail"])
+    return result
 
 
 @app.post("/api/v1/route/resolve")
 def route_resolve_post(payload: RouteResolveRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
     with conn.transaction():
-        return resolve_route(
+        result = resolve_route(
             conn,
             payload.target,
             payload.caller,
@@ -791,6 +821,10 @@ def route_resolve_post(payload: RouteResolveRequest, conn: Connection = Depends(
             payload.call_id,
             payload.log_cdr,
         )
+    http_err = result.pop("_http_error", None)
+    if http_err:
+        raise HTTPException(status_code=http_err["status_code"], detail=http_err["detail"])
+    return result
 
 
 # -------------------- Call Detail Records --------------------
@@ -799,7 +833,14 @@ def route_resolve_post(payload: RouteResolveRequest, conn: Connection = Depends(
 @app.get("/api/v1/cdrs")
 def list_cdrs(
     limit: int = Query(default=50, ge=1, le=500),
-    route_decision: Literal["ROUTE_FREE_IP", "ROUTE_MOCK_CARRIER", "ROUTE_FAILOVER_CARRIER", "ROUTE_GUEST_WEB_IP"] | None = Query(default=None),
+    route_decision: Literal[
+        "ROUTE_FREE_IP",
+        "ROUTE_MOCK_CARRIER",
+        "ROUTE_FAILOVER_CARRIER",
+        "ROUTE_GUEST_WEB_IP",
+        "ROUTE_REAL_PSTN",
+        "ROUTE_BLOCKED_PSTN",
+    ] | None = Query(default=None),
     conn: Connection = Depends(get_conn),
 ) -> list[dict[str, Any]]:
     if route_decision:
@@ -824,12 +865,18 @@ def list_cdrs(
 
 
 @app.get("/api/v1/cdrs/by-call-id/{call_id}")
-def get_cdr_by_call_id(call_id: str, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+def get_cdr_by_call_id(
+    call_id: str,
+    optional: bool = Query(default=False),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any] | None:
     row = conn.execute(
         "SELECT * FROM call_detail_records WHERE call_id = %s ORDER BY id DESC LIMIT 1",
         (call_id,),
     ).fetchone()
     if row is None:
+        if optional:
+            return None
         raise HTTPException(status_code=404, detail=f"No CDR found for call_id={call_id}")
     row["cost_per_min_inr"] = float(row["cost_per_min_inr"])
     row["estimated_cost_inr"] = float(row["estimated_cost_inr"])

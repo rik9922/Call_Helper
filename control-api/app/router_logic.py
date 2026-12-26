@@ -18,6 +18,61 @@ from app.guest_links import complete_guest_link
 from app.numbering import normalize_number, resolve_caller_cli
 
 
+def get_pstn_allowlist() -> set[str]:
+    settings = get_settings()
+    items = set()
+    for raw in settings.pstn_allowlist_csv.split(","):
+        cleaned = raw.strip()
+        if cleaned:
+            items.add(normalize_number(cleaned))
+    return items
+
+
+def get_daily_real_pstn_used_seconds(conn: Connection) -> int:
+    row = conn.execute(
+        """
+        SELECT COALESCE(SUM(billsec), 0)::int AS used_sec
+        FROM call_detail_records
+        WHERE COALESCE(final_route, route_decision) = 'ROUTE_REAL_PSTN'
+          AND started_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+        """
+    ).fetchone()
+    return int(row["used_sec"]) if row else 0
+
+
+def _log_blocked_pstn_cdr(
+    conn: Connection,
+    *,
+    call_id: str,
+    caller_account: str | None,
+    resolved_cli: str,
+    target_raw: str,
+    normalized: str,
+    block_code: str,
+    reason: str,
+) -> int:
+    row = conn.execute(
+        """
+        INSERT INTO call_detail_records (
+            call_id, caller_account, caller_cli, callee_raw, callee_normalized,
+            route_decision, attempted_route, final_route, sip_target,
+            cost_per_min_inr, estimated_cost_inr, disposition, ended_at, metadata
+        )
+        VALUES (%s, %s, %s, %s, %s, 'ROUTE_BLOCKED_PSTN', 'ROUTE_REAL_PSTN', 'ROUTE_BLOCKED_PSTN', '', 0.0000, 0.0000, 'FAILED', NOW(), %s)
+        RETURNING id
+        """,
+        (
+            call_id,
+            caller_account,
+            resolved_cli,
+            target_raw,
+            normalized,
+            Jsonb({"owner_type": "real_pstn", "block_code": block_code, "reason": reason}),
+        ),
+    ).fetchone()
+    return int(row["id"])
+
+
 def _probe_pjsip_reachability(local_user: str) -> dict[str, Any]:
     """Query Asterisk ARI read-only endpoint state for a live reachability hint."""
     settings = get_settings()
@@ -51,6 +106,8 @@ def resolve_route(
     override_cli: str | None = None,
     call_id: str | None = None,
     log_cdr: bool = True,
+    *,
+    asterisk_mode: bool = False,
 ) -> dict[str, Any]:
     """Query Private ENUM first; return primary IP route + optional carrier fallback."""
     settings = get_settings()
@@ -217,21 +274,119 @@ def resolve_route(
         else:
             reachability = {"online": True, "state": "peered_voip", "source": "private_enum"}
     else:
-        decision = "ROUTE_MOCK_CARRIER"
-        sip_target = f"sip:{normalized}@{settings.mock_carrier_trunk}"
-        dial_target = f"PJSIP/{normalized}@{settings.mock_carrier_trunk}"
-        cost_per_min = carrier_rate
-        reason = "No reachable Private ENUM/IP entry; falling back to simulated carrier trunk"
-        owner_type = "mock_carrier"
-        primary_route = {
-            "route_decision": "ROUTE_MOCK_CARRIER",
-            "owner_type": owner_type,
-            "target": normalized,
-            "sip_uri": sip_target,
-            "dial_target": dial_target,
-            "cost_per_min_inr": float(carrier_rate),
-        }
-        reachability = {"online": False, "state": "carrier_only", "source": "private_enum_miss"}
+        # Phase 9: Pluggable real Wi-Fi-to-SIM PSTN trunk with mandatory cost/abuse guardrails
+        if settings.trunk_mode == "real_sip":
+            allowlist = get_pstn_allowlist()
+            if normalized not in allowlist:
+                block_msg = f"Destination {normalized} is not in PSTN_ALLOWLIST_CSV"
+                cdr_blocked_id = None
+                if log_cdr:
+                    cdr_blocked_id = _log_blocked_pstn_cdr(
+                        conn,
+                        call_id=effective_call_id,
+                        caller_account=caller_account,
+                        resolved_cli=resolved_cli,
+                        target_raw=target_raw,
+                        normalized=normalized,
+                        block_code="PSTN_NUMBER_NOT_ALLOWLISTED",
+                        reason=block_msg,
+                    )
+                result_blocked = {
+                    "call_id": effective_call_id,
+                    "callee_raw": target_raw,
+                    "callee_normalized": normalized,
+                    "route_decision": "ROUTE_BLOCKED_PSTN",
+                    "block_code": "PSTN_NUMBER_NOT_ALLOWLISTED",
+                    "owner_type": "real_pstn",
+                    "sip_target": "",
+                    "dial_target": "",
+                    "resolved_cli": resolved_cli,
+                    "cost_per_min_inr": 0.0,
+                    "max_call_seconds": 0,
+                    "reason": block_msg,
+                    "cdr_id": cdr_blocked_id,
+                }
+                if not asterisk_mode:
+                    result_blocked["_http_error"] = {
+                        "status_code": 403,
+                        "detail": {"code": "PSTN_NUMBER_NOT_ALLOWLISTED", "message": block_msg, "cdr_id": cdr_blocked_id},
+                    }
+                return result_blocked
+
+            used_sec = get_daily_real_pstn_used_seconds(conn)
+            budget_sec = settings.pstn_daily_budget_minutes * 60
+            if used_sec >= budget_sec:
+                block_msg = (
+                    f"Daily PSTN budget exceeded ({used_sec}s used / {budget_sec}s limit)"
+                )
+                cdr_blocked_id = None
+                if log_cdr:
+                    cdr_blocked_id = _log_blocked_pstn_cdr(
+                        conn,
+                        call_id=effective_call_id,
+                        caller_account=caller_account,
+                        resolved_cli=resolved_cli,
+                        target_raw=target_raw,
+                        normalized=normalized,
+                        block_code="PSTN_DAILY_BUDGET_EXCEEDED",
+                        reason=block_msg,
+                    )
+                result_budget = {
+                    "call_id": effective_call_id,
+                    "callee_raw": target_raw,
+                    "callee_normalized": normalized,
+                    "route_decision": "ROUTE_BLOCKED_PSTN",
+                    "block_code": "PSTN_DAILY_BUDGET_EXCEEDED",
+                    "owner_type": "real_pstn",
+                    "sip_target": "",
+                    "dial_target": "",
+                    "resolved_cli": resolved_cli,
+                    "cost_per_min_inr": 0.0,
+                    "max_call_seconds": 0,
+                    "reason": block_msg,
+                    "cdr_id": cdr_blocked_id,
+                }
+                if not asterisk_mode:
+                    result_budget["_http_error"] = {
+                        "status_code": 403,
+                        "detail": {"code": "PSTN_DAILY_BUDGET_EXCEEDED", "message": block_msg, "cdr_id": cdr_blocked_id},
+                    }
+                return result_budget
+
+            decision = "ROUTE_REAL_PSTN"
+            real_host = settings.real_sip_host or "real-pstn-trunk"
+            sip_target = f"sip:{normalized}@{real_host}"
+            dial_target = f"PJSIP/{normalized}@real-pstn-trunk"
+            resolved_cli = settings.real_sip_caller_id or resolved_cli
+            cost_per_min = carrier_rate
+            reason = f"Allowlisted real PSTN call (max {settings.pstn_max_call_seconds}s, {max(0, budget_sec - used_sec)}s daily budget left)"
+            owner_type = "real_pstn"
+            primary_route = {
+                "route_decision": "ROUTE_REAL_PSTN",
+                "owner_type": owner_type,
+                "target": normalized,
+                "sip_uri": sip_target,
+                "dial_target": dial_target,
+                "max_call_seconds": settings.pstn_max_call_seconds,
+                "cost_per_min_inr": float(carrier_rate),
+            }
+            reachability = {"online": True, "state": "real_pstn_allowlisted", "source": "pstn_allowlist"}
+        else:
+            decision = "ROUTE_MOCK_CARRIER"
+            sip_target = f"sip:{normalized}@{settings.mock_carrier_trunk}"
+            dial_target = f"PJSIP/{normalized}@{settings.mock_carrier_trunk}"
+            cost_per_min = carrier_rate
+            reason = "No reachable Private ENUM/IP entry; falling back to simulated carrier trunk"
+            owner_type = "mock_carrier"
+            primary_route = {
+                "route_decision": "ROUTE_MOCK_CARRIER",
+                "owner_type": owner_type,
+                "target": normalized,
+                "sip_uri": sip_target,
+                "dial_target": dial_target,
+                "cost_per_min_inr": float(carrier_rate),
+            }
+            reachability = {"online": False, "state": "carrier_only", "source": "private_enum_miss"}
 
     cdr_id: int | None = None
     if log_cdr:
@@ -298,6 +453,8 @@ def resolve_route(
         "fallback_sip_target": fallback_sip_target,
         "reachability": reachability,
         "ip_online": bool(reachability["online"]) if reachability["online"] is not None else None,
+        "trunk_mode": settings.trunk_mode,
+        "max_call_seconds": settings.pstn_max_call_seconds if decision == "ROUTE_REAL_PSTN" else None,
     }
 
 
@@ -379,7 +536,7 @@ def complete_cdr(
 
     effective_route = row["final_route"] or row["route_decision"]
     cost_per_min = Decimal(str(row["cost_per_min_inr"]))
-    if disposition == "ANSWERED" and billsec > 0 and effective_route in ("ROUTE_MOCK_CARRIER", "ROUTE_FAILOVER_CARRIER"):
+    if disposition == "ANSWERED" and billsec > 0 and effective_route in ("ROUTE_MOCK_CARRIER", "ROUTE_FAILOVER_CARRIER", "ROUTE_REAL_PSTN"):
         est_cost = (cost_per_min * Decimal(billsec) / Decimal(60)).quantize(
             Decimal("0.0001"), rounding=ROUND_HALF_UP
         )

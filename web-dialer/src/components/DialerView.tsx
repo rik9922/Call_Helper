@@ -136,9 +136,9 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
     const poll = async () => {
       try {
         const rec = await api.getCdrByCallId(phone.callId);
-        if (!cancelled) setActiveCdr(rec);
+        if (!cancelled && rec) setActiveCdr(rec);
       } catch {
-        // CDR row may not be inserted during the first milliseconds of INVITE
+        // Ignore transient network errors while polling active CDR
       }
     };
     void poll();

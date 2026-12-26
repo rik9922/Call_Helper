@@ -32,6 +32,94 @@ sed \
   -e "s|\${ASTERISK_ARI_PASS}|${ASTERISK_ARI_PASS}|g" \
   /opt/callhelper/ari.conf.tmpl > /etc/asterisk/ari.conf
 
+# Phase 9: Optional pluggable real Wi-Fi-to-SIM SIP trunk (active only when TRUNK_MODE=real_sip)
+TRUNK_MODE_VAL="${TRUNK_MODE:-mock}"
+if [ "${TRUNK_MODE_VAL}" = "real_sip" ] && [ -n "${REAL_SIP_HOST:-}" ]; then
+  REAL_PORT="${REAL_SIP_PORT:-5061}"
+  REAL_TRANS="${REAL_SIP_TRANSPORT:-tls}"
+  REAL_FROM="${REAL_SIP_FROM_DOMAIN:-${REAL_SIP_HOST}}"
+  if [ "${REAL_TRANS}" = "tls" ]; then
+    PJSIP_TRANS="transport-tls"
+    MEDIA_ENC="sdes"
+    cat <<'EOF' >> /etc/asterisk/pjsip.conf
+
+; ---------------- Phase 9 Client TLS Transport (Real SIP Trunk) ----------------
+[transport-tls]
+type=transport
+protocol=tls
+bind=0.0.0.0:0
+method=tlsv1_2
+ca_list_file=/etc/ssl/certs/ca-certificates.crt
+verify_server=yes
+EOF
+  else
+    PJSIP_TRANS="transport-udp"
+    MEDIA_ENC="no"
+  fi
+
+  REAL_AUTH_LINES=""
+  if [ -n "${REAL_SIP_USER:-}" ] && [ -n "${REAL_SIP_PASS:-}" ]; then
+    REAL_AUTH_LINES="outbound_auth=real-pstn-trunk-auth
+from_user=${REAL_SIP_USER}"
+  fi
+
+  cat <<EOF >> /etc/asterisk/pjsip.conf
+
+; ---------------- Phase 9 Pluggable Real PSTN Trunk ----------------
+[real-pstn-trunk]
+type=aor
+contact=sip:${REAL_SIP_HOST}:${REAL_PORT}
+qualify_frequency=30
+
+[real-pstn-trunk]
+type=identify
+endpoint=real-pstn-trunk
+match=${REAL_SIP_HOST}
+
+[real-pstn-trunk]
+type=endpoint
+context=from-internal
+transport=${PJSIP_TRANS}
+disallow=all
+allow=ulaw,alaw,opus
+aors=real-pstn-trunk
+from_domain=${REAL_FROM}
+direct_media=no
+rtp_symmetric=yes
+force_rport=yes
+media_encryption=${MEDIA_ENC}
+trust_id_outbound=yes
+send_pai=yes
+send_rpid=yes
+tos_audio=ef
+cos_audio=5
+${REAL_AUTH_LINES}
+EOF
+
+  if [ -n "${REAL_SIP_USER:-}" ] && [ -n "${REAL_SIP_PASS:-}" ]; then
+    cat <<EOF >> /etc/asterisk/pjsip.conf
+
+[real-pstn-trunk-auth]
+type=auth
+auth_type=userpass
+username=${REAL_SIP_USER}
+password=${REAL_SIP_PASS}
+
+[real-pstn-trunk-reg]
+type=registration
+transport=${PJSIP_TRANS}
+outbound_auth=real-pstn-trunk-auth
+server_uri=sip:${REAL_SIP_HOST}:${REAL_PORT}
+client_uri=sip:${REAL_SIP_USER}@${REAL_FROM}
+retry_interval=60
+expiration=300
+EOF
+  fi
+  echo "Configured real-pstn-trunk (${REAL_TRANS}://${REAL_SIP_HOST}:${REAL_PORT})"
+else
+  echo "TRUNK_MODE=${TRUNK_MODE_VAL} — keeping ₹0 asterisk-mock-carrier active."
+fi
+
 # Make readable TLS cert copies in case Asterisk runs as non-root
 mkdir -p /tmp/certs
 cp /etc/asterisk/certs/localhost+lan.pem /tmp/certs/localhost+lan.pem

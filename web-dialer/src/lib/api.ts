@@ -10,6 +10,7 @@ import type {
   RouteResolution,
   SipCredentials,
   Subscriber,
+  TrunkStatus,
   VirtualNumber,
 } from "./types";
 
@@ -55,6 +56,8 @@ async function apiFetch<T>(path: string, options: RequestInit = {}, token?: stri
 
 export const api = {
   health: () => apiFetch<{ status: string; service: string }>("/control-health", {}, null),
+
+  getTrunkStatus: () => apiFetch<TrunkStatus>("/api/v1/trunk/status", {}, null),
 
   login: (identifier: string, password: string) =>
     apiFetch<{ access_token: string; subscriber: Subscriber }>(
@@ -134,7 +137,7 @@ export const api = {
   },
 
   getCdrByCallId: (callId: string) =>
-    apiFetch<CdrRecord>(`/api/v1/cdrs/by-call-id/${encodeURIComponent(callId)}`),
+    apiFetch<CdrRecord | null>(`/api/v1/cdrs/by-call-id/${encodeURIComponent(callId)}?optional=true`),
 
   createGuestLink: (host: string, ttlSeconds = 600) =>
     apiFetch<GuestLinkCreated>("/api/v1/guest-links", {

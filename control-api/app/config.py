@@ -41,6 +41,15 @@ class Settings:
         self.asterisk_ari_url: str = os.environ.get("ASTERISK_ARI_URL", "").rstrip("/")
         self.asterisk_ari_user: str = os.environ.get("ASTERISK_ARI_USER", "")
         self.asterisk_ari_pass: str = os.environ.get("ASTERISK_ARI_PASS", "")
+        # Phase 9 pluggable outbound PSTN trunk & strict cost/abuse guardrails
+        self.trunk_mode: str = os.environ.get("TRUNK_MODE", "mock").strip().lower()
+        self.real_sip_host: str = os.environ.get("REAL_SIP_HOST", "").strip()
+        self.real_sip_port: int = int(os.environ.get("REAL_SIP_PORT", "5061") or "5061")
+        self.real_sip_transport: str = os.environ.get("REAL_SIP_TRANSPORT", "tls").strip().lower()
+        self.real_sip_caller_id: str = os.environ.get("REAL_SIP_CALLER_ID", "").strip()
+        self.pstn_allowlist_csv: str = os.environ.get("PSTN_ALLOWLIST_CSV", "")
+        self.pstn_max_call_seconds: int = max(15, int(os.environ.get("PSTN_MAX_CALL_SECONDS", "180") or "180"))
+        self.pstn_daily_budget_minutes: int = max(0, int(os.environ.get("PSTN_DAILY_BUDGET_MINUTES", "15") or "15"))
         self.sip_seed_passwords: dict[str, str] = {
             acct: os.environ[f"SIP_PASS_{acct}"]
             for acct in ("1001", "1002", "1003")

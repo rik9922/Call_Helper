@@ -46,7 +46,7 @@ export function HistoryView() {
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <h2 className="text-base font-semibold text-slate-900">Call History & Route Analytics</h2>
           <div className="flex flex-wrap items-center gap-2">
-            {(["ALL", "ROUTE_FREE_IP", "ROUTE_GUEST_WEB_IP", "ROUTE_FAILOVER_CARRIER", "ROUTE_MOCK_CARRIER"] as const).map((key) => (
+            {(["ALL", "ROUTE_FREE_IP", "ROUTE_GUEST_WEB_IP", "ROUTE_FAILOVER_CARRIER", "ROUTE_MOCK_CARRIER", "ROUTE_REAL_PSTN", "ROUTE_BLOCKED_PSTN"] as const).map((key) => (
               <button
                 key={key}
                 type="button"
@@ -65,6 +65,10 @@ export function HistoryView() {
                   ? "Guest Link ₹0"
                   : key === "ROUTE_FAILOVER_CARRIER"
                   ? "IP → Carrier Failover"
+                  : key === "ROUTE_REAL_PSTN"
+                  ? "Live PSTN"
+                  : key === "ROUTE_BLOCKED_PSTN"
+                  ? "Blocked PSTN"
                   : "Mock Carrier"}
               </button>
             ))}
@@ -106,6 +110,8 @@ export function HistoryView() {
                   const isFailover = finalRoute === "ROUTE_FAILOVER_CARRIER";
                   const isFreeIp = finalRoute === "ROUTE_FREE_IP";
                   const isGuestIp = finalRoute === "ROUTE_GUEST_WEB_IP";
+                  const isBlocked = finalRoute === "ROUTE_BLOCKED_PSTN";
+                  const isRealPstn = finalRoute === "ROUTE_REAL_PSTN";
                   return (
                     <tr key={cdr.id} className="hover:bg-slate-50/60">
                       <th scope="row" className="px-4 py-3 font-mono font-medium text-slate-900 tabular-nums whitespace-nowrap">
@@ -121,6 +127,10 @@ export function HistoryView() {
                               ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                               : isGuestIp
                               ? "bg-blue-50 text-blue-700 border-blue-200"
+                              : isBlocked
+                              ? "bg-rose-50 text-rose-700 border-rose-200"
+                              : isRealPstn
+                              ? "bg-indigo-50 text-indigo-800 border-indigo-200"
                               : isFailover
                               ? "bg-orange-50 text-orange-800 border-orange-300"
                               : "bg-amber-50 text-amber-800 border-amber-200"
@@ -130,6 +140,10 @@ export function HistoryView() {
                             ? "Free IP ₹0"
                             : isGuestIp
                             ? "Guest Web IP ₹0"
+                            : isBlocked
+                            ? "Blocked (Guardrail)"
+                            : isRealPstn
+                            ? "Live PSTN"
                             : isFailover
                             ? "IP Offline → Auto-Switched to Carrier"
                             : "Mock Carrier"}
