@@ -278,3 +278,30 @@ Clean rerun (`web-dialer/scripts/android-real-device-call-test.mjs`, exit `0`, *
   - **`EXTERNAL_REQUESTS: []`**, **`CONSOLE_ERRORS: []`**.
 
 
+
+---
+
+## 10. Phase 7: Zero-Install 1-Tap WebRTC Guest Link Benchmarks
+
+Executed via `web-dialer/scripts/test-phase7-guest-link.mjs` between **authenticated Mac Desktop (`1001`)** and **completely logged-out real Chrome on SIM-less Android (`22021211RI`, Android `14`, `gsm.sim.state=ABSENT,ABSENT`)** opening `/c/<token>` with zero app install, zero signup, and cleared storage.
+
+### 10.1 Security & Lifecycle Controls
+- **128-bit URL-safe single-use tokens** (`secrets.token_urlsafe(16)`), default 10-minute TTL (`ttl_seconds=600`).
+- **Toll-fraud isolation:** Ephemeral `guest_<shortid>` accounts are provisioned in PostgreSQL PJSIP Realtime with `context='from-guest'`, and `control-api` locks routing strictly to the link's `creator_account` (`ROUTE_GUEST_WEB_IP`, `₹0.0000/min`). Attempting to dial a carrier/PSTN target returns `ROUTE_GUEST_DENIED` (`Hangup(21)`).
+- **Rate limiting:** Unauthenticated `GET /api/v1/guest-links/{token}` and `POST /api/v1/guest-links/{token}/accept` enforce a per-IP sliding window (`HTTP 429`).
+- **Automatic cleanup:** Both hangup (`complete_cdr` / `POST /complete`) and a 30-second background TTL reaper mark links `COMPLETED`/`EXPIRED` and delete `guest_*` rows from `ps_endpoints`, `ps_auths`, and `ps_aors`.
+
+### 10.2 Measured Live Benchmarks
+
+| Metric | Measured Value |
+| --- | --- |
+| Guest page load (`/c/<token>`, logged-out Android Chrome) | **`888 ms`** (zero login wall) |
+| 1-tap `Answer Call` → `ESTABLISHED` (ephemeral WSS register + INVITE + Mac answer) | **`8,369 ms`** |
+| Mac (`1001`) WebRTC telemetry | `ice=connected`, `audio/opus`, `rtt=1 ms`, `loss=21.03%`*, `tx=249 pkts (13,899 B)`, `rx=184 pkts (10,520 B)` |
+| Logged-out Android Guest (`guest_f71a2b4a`) telemetry | `ice=connected`, `audio/opus`, `loss=0%`, `tx=269 pkts (15,130 B)`, `rx=271 pkts (15,698 B)` |
+| PostgreSQL CDR Row | **`#85`**: `guest_f71a2b4a \| 1001 \| ROUTE_GUEST_WEB_IP \| ANSWERED \| billsec=6 \| cost_per_min_inr=0.0000 \| estimated_cost_inr=0.0000` |
+| Re-opening `/c/<token>` after hangup | **`HTTP 410 Gone`**; UI displays `"This one-time call link has expired."` |
+| Ephemeral Realtime purge | `link_status=COMPLETED`, `ps_endpoints=0`, `ps_auths=0`, `ps_aors=0` (`remaining_ep=0`) |
+| `control-api` Pytest suite | **`9 passed in 0.47s`** (includes single-use `410`, destination lock, hangup cleanup, TTL expiry, and `429` rate limit) |
+
+*\*Consistent with Section 9.5, the intermittent `21.03%` uplink loss on Mac RX reflects Android's 2.4 GHz Wi-Fi DTIM power-save (`mSuspendOptimizationsEnabled=true`); Android downlink RX measured `0%` loss.*

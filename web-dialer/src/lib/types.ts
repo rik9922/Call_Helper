@@ -34,7 +34,11 @@ export interface PoolResponse {
   numbers: VirtualNumber[];
 }
 
-export type RouteDecision = "ROUTE_FREE_IP" | "ROUTE_MOCK_CARRIER" | "ROUTE_FAILOVER_CARRIER";
+export type RouteDecision =
+  | "ROUTE_FREE_IP"
+  | "ROUTE_MOCK_CARRIER"
+  | "ROUTE_FAILOVER_CARRIER"
+  | "ROUTE_GUEST_WEB_IP";
 
 export interface RouteReachability {
   online: boolean | null;
@@ -106,6 +110,38 @@ export interface EnumRecord {
   is_reachable: boolean;
   description: string;
   updated_at: string;
+}
+
+export interface GuestLinkCreated {
+  token: string;
+  url: string;
+  creator_account: string;
+  caller_cli: string;
+  guest_sip_user: string;
+  status: "PENDING" | "ACTIVE" | "EXPIRED" | "COMPLETED";
+  ttl_seconds: number;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface GuestLinkPublic {
+  token: string;
+  creator_account: string;
+  creator_display_name: string;
+  caller_cli: string;
+  status: "PENDING" | "ACTIVE" | "EXPIRED" | "COMPLETED";
+  expires_at: string;
+  created_at: string;
+  answered_at: string | null;
+}
+
+export interface GuestLinkAccepted extends SipCredentials {
+  token: string;
+  status: string;
+  target_account: string;
+  creator_display_name: string;
+  caller_cli: string;
+  expires_at: string;
 }
 
 export interface SipCredentials {

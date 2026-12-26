@@ -1,8 +1,12 @@
 import type {
   CdrRecord,
   EnumRecord,
+  GuestLinkAccepted,
+  GuestLinkCreated,
+  GuestLinkPublic,
   NumbersResponse,
   PoolResponse,
+  RouteDecision,
   RouteResolution,
   SipCredentials,
   Subscriber,
@@ -123,7 +127,7 @@ export const api = {
     return apiFetch<RouteResolution>(`/api/v1/route/resolve?${qs.toString()}`);
   },
 
-  getCdrs: (limit = 100, routeDecision?: "ROUTE_FREE_IP" | "ROUTE_MOCK_CARRIER" | "ROUTE_FAILOVER_CARRIER") => {
+  getCdrs: (limit = 100, routeDecision?: RouteDecision) => {
     const qs = new URLSearchParams({ limit: String(limit) });
     if (routeDecision) qs.set("route_decision", routeDecision);
     return apiFetch<CdrRecord[]>(`/api/v1/cdrs?${qs.toString()}`);
@@ -131,6 +135,29 @@ export const api = {
 
   getCdrByCallId: (callId: string) =>
     apiFetch<CdrRecord>(`/api/v1/cdrs/by-call-id/${encodeURIComponent(callId)}`),
+
+  createGuestLink: (host: string, ttlSeconds = 600) =>
+    apiFetch<GuestLinkCreated>("/api/v1/guest-links", {
+      method: "POST",
+      body: JSON.stringify({ host, ttl_seconds: ttlSeconds }),
+    }),
+
+  getGuestLink: (token: string) =>
+    apiFetch<GuestLinkPublic>(`/api/v1/guest-links/${encodeURIComponent(token)}`, {}, null),
+
+  acceptGuestLink: (token: string, host: string) =>
+    apiFetch<GuestLinkAccepted>(
+      `/api/v1/guest-links/${encodeURIComponent(token)}/accept`,
+      { method: "POST", body: JSON.stringify({ host }) },
+      null
+    ),
+
+  completeGuestLink: (token: string) =>
+    apiFetch<{ token: string; status: string; guest_sip_user: string }>(
+      `/api/v1/guest-links/${encodeURIComponent(token)}/complete`,
+      { method: "POST" },
+      null
+    ),
 
   getEnum: () => apiFetch<EnumRecord[]>("/api/v1/enum"),
 

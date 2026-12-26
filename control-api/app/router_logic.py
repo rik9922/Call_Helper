@@ -14,6 +14,7 @@ from psycopg import Connection
 from psycopg.types.json import Jsonb
 
 from app.config import get_settings
+from app.guest_links import complete_guest_link
 from app.numbering import normalize_number, resolve_caller_cli
 
 
@@ -57,6 +58,99 @@ def resolve_route(
     resolved_cli = resolve_caller_cli(conn, caller_account, override_cli)
     effective_call_id = call_id or f"route-{uuid.uuid4().hex[:12]}"
     carrier_rate = settings.mock_carrier_rate_per_min_inr.quantize(Decimal("0.0001"))
+
+    # Phase 7: Ephemeral guest_* callers are strictly locked to their creator_account
+    # and always billed at ₹0.00/min under ROUTE_GUEST_WEB_IP (zero toll-fraud exposure).
+    if caller_account and caller_account.startswith("guest_"):
+        guest_row = conn.execute(
+            """
+            SELECT token, creator_account, caller_cli, guest_sip_user, status, expires_at
+            FROM guest_call_links
+            WHERE guest_sip_user = %s
+              AND status IN ('PENDING', 'ACTIVE')
+              AND expires_at > NOW()
+            LIMIT 1
+            """,
+            (caller_account,),
+        ).fetchone()
+        if guest_row is None or normalized not in (guest_row["creator_account"], normalize_number(guest_row["caller_cli"])):
+            return {
+                "call_id": effective_call_id,
+                "callee_raw": target_raw,
+                "callee_normalized": normalized,
+                "route_decision": "ROUTE_GUEST_DENIED",
+                "owner_type": "guest_web",
+                "sip_target": "",
+                "dial_target": "",
+                "resolved_cli": caller_account,
+                "cost_per_min_inr": 0.0,
+                "reason": "Guest link is expired or target does not match link creator",
+                "cdr_id": None,
+                "primary_route": None,
+                "fallback_route": None,
+                "fallback_number": "",
+                "fallback_dial_target": "",
+                "fallback_sip_target": "",
+                "reachability": {"online": False, "state": "denied", "source": "guest_lock"},
+                "ip_online": False,
+            }
+
+        creator = guest_row["creator_account"]
+        sip_target = f"sip:{creator}@{settings.sip_domain}"
+        reachability = _probe_pjsip_reachability(creator)
+        cdr_id_g: int | None = None
+        if log_cdr:
+            cdr_g = conn.execute(
+                """
+                INSERT INTO call_detail_records (
+                    call_id, caller_account, caller_cli, callee_raw, callee_normalized,
+                    route_decision, attempted_route, final_route, sip_target,
+                    cost_per_min_inr, estimated_cost_inr, disposition, metadata
+                )
+                VALUES (%s, %s, %s, %s, %s, 'ROUTE_GUEST_WEB_IP', 'ROUTE_GUEST_WEB_IP', 'ROUTE_GUEST_WEB_IP', %s, 0.0000, 0.0000, 'ROUTED', %s)
+                RETURNING id
+                """,
+                (
+                    effective_call_id,
+                    caller_account,
+                    f"guest:{guest_row['guest_sip_user']}",
+                    target_raw,
+                    creator,
+                    sip_target,
+                    Jsonb({"owner_type": "guest_web", "guest_token": guest_row["token"], "creator_cli": guest_row["caller_cli"]}),
+                ),
+            ).fetchone()
+            cdr_id_g = int(cdr_g["id"])
+            conn.execute(
+                "UPDATE guest_call_links SET call_id = %s WHERE token = %s",
+                (effective_call_id, guest_row["token"]),
+            )
+        return {
+            "call_id": effective_call_id,
+            "callee_raw": target_raw,
+            "callee_normalized": creator,
+            "route_decision": "ROUTE_GUEST_WEB_IP",
+            "owner_type": "guest_web",
+            "sip_target": sip_target,
+            "dial_target": creator,
+            "resolved_cli": guest_row["guest_sip_user"],
+            "cost_per_min_inr": 0.0,
+            "reason": f"Zero-install guest link calling {creator}",
+            "cdr_id": cdr_id_g,
+            "primary_route": {
+                "route_decision": "ROUTE_GUEST_WEB_IP",
+                "owner_type": "guest_web",
+                "target": creator,
+                "sip_uri": sip_target,
+                "cost_per_min_inr": 0.0,
+            },
+            "fallback_route": None,
+            "fallback_number": "",
+            "fallback_dial_target": "",
+            "fallback_sip_target": "",
+            "reachability": reachability,
+            "ip_online": bool(reachability["online"]) if reachability["online"] is not None else None,
+        }
 
     # Lookup 1: exact normalized match in Private ENUM / peered IP registry
     enum_row = conn.execute(
@@ -272,7 +366,7 @@ def complete_cdr(
     """Finalize CDR on call hangup and calculate pro-rata simulated cost in INR."""
     row = conn.execute(
         """
-        SELECT id, cost_per_min_inr, route_decision, final_route
+        SELECT id, caller_account, cost_per_min_inr, route_decision, final_route
         FROM call_detail_records
         WHERE call_id = %s
         ORDER BY id DESC
@@ -310,4 +404,10 @@ def complete_cdr(
         """,
         (disposition, max(duration_sec, 0), max(billsec, 0), est_cost, row["id"]),
     ).fetchone()
+
+    # Phase 7 cleanup hook: mark guest link COMPLETED and remove ephemeral PJSIP Realtime rows
+    caller_acct = str(row.get("caller_account") or "")
+    if effective_route == "ROUTE_GUEST_WEB_IP" or caller_acct.startswith("guest_"):
+        complete_guest_link(conn, guest_sip_user=caller_acct, call_id=call_id)
+
     return updated

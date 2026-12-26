@@ -25,7 +25,10 @@ export function HistoryView() {
   }, [load]);
 
   const totalCalls = cdrs.length;
-  const freeIpCalls = cdrs.filter((c) => (c.final_route ?? c.route_decision) === "ROUTE_FREE_IP").length;
+  const freeIpCalls = cdrs.filter((c) => {
+    const r = c.final_route ?? c.route_decision;
+    return r === "ROUTE_FREE_IP" || r === "ROUTE_GUEST_WEB_IP";
+  }).length;
   const failoverCalls = cdrs.filter((c) => (c.final_route ?? c.route_decision) === "ROUTE_FAILOVER_CARRIER").length;
   const freeRatio = totalCalls > 0 ? Math.round((freeIpCalls / totalCalls) * 100) : 0;
   const totalCost = cdrs.reduce((sum, c) => sum + c.estimated_cost_inr, 0);
@@ -43,7 +46,7 @@ export function HistoryView() {
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <h2 className="text-base font-semibold text-slate-900">Call History & Route Analytics</h2>
           <div className="flex flex-wrap items-center gap-2">
-            {(["ALL", "ROUTE_FREE_IP", "ROUTE_FAILOVER_CARRIER", "ROUTE_MOCK_CARRIER"] as const).map((key) => (
+            {(["ALL", "ROUTE_FREE_IP", "ROUTE_GUEST_WEB_IP", "ROUTE_FAILOVER_CARRIER", "ROUTE_MOCK_CARRIER"] as const).map((key) => (
               <button
                 key={key}
                 type="button"
@@ -58,6 +61,8 @@ export function HistoryView() {
                   ? "All Routes"
                   : key === "ROUTE_FREE_IP"
                   ? "Free IP ₹0"
+                  : key === "ROUTE_GUEST_WEB_IP"
+                  ? "Guest Link ₹0"
                   : key === "ROUTE_FAILOVER_CARRIER"
                   ? "IP → Carrier Failover"
                   : "Mock Carrier"}
@@ -100,6 +105,7 @@ export function HistoryView() {
                   const finalRoute = cdr.final_route ?? cdr.route_decision;
                   const isFailover = finalRoute === "ROUTE_FAILOVER_CARRIER";
                   const isFreeIp = finalRoute === "ROUTE_FREE_IP";
+                  const isGuestIp = finalRoute === "ROUTE_GUEST_WEB_IP";
                   return (
                     <tr key={cdr.id} className="hover:bg-slate-50/60">
                       <th scope="row" className="px-4 py-3 font-mono font-medium text-slate-900 tabular-nums whitespace-nowrap">
@@ -113,6 +119,8 @@ export function HistoryView() {
                           className={`inline-flex px-2 py-0.5 text-xs font-medium rounded-full border whitespace-nowrap ${
                             isFreeIp
                               ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                              : isGuestIp
+                              ? "bg-blue-50 text-blue-700 border-blue-200"
                               : isFailover
                               ? "bg-orange-50 text-orange-800 border-orange-300"
                               : "bg-amber-50 text-amber-800 border-amber-200"
@@ -120,6 +128,8 @@ export function HistoryView() {
                         >
                           {isFreeIp
                             ? "Free IP ₹0"
+                            : isGuestIp
+                            ? "Guest Web IP ₹0"
                             : isFailover
                             ? "IP Offline → Auto-Switched to Carrier"
                             : "Mock Carrier"}

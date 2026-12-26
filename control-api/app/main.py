@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -12,13 +13,21 @@ import time
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from psycopg import Connection, errors as pg_errors
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
 from app.db import close_pool, get_conn, init_pool
+from app.guest_links import (
+    accept_guest_link,
+    cleanup_expired_guest_links,
+    complete_guest_link,
+    create_guest_link,
+    get_guest_link_public,
+    guest_rate_limiter,
+)
 from app.numbering import (
     normalize_number,
     reclaim_idle_numbers,
@@ -117,12 +126,31 @@ def _seed_lab_passwords() -> None:
                     )
 
 
+async def _guest_reaper_loop() -> None:
+    """Periodically expire overdue guest links and purge ephemeral PJSIP rows."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            pool = init_pool()
+            with pool.connection() as conn:
+                with conn.transaction():
+                    cleanup_expired_guest_links(conn)
+        except Exception:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_pool()
     _seed_lab_passwords()
-    yield
-    close_pool()
+    reaper = asyncio.create_task(_guest_reaper_loop())
+    try:
+        yield
+    finally:
+        reaper.cancel()
+        with suppress(asyncio.CancelledError):
+            await reaper
+        close_pool()
 
 
 app = FastAPI(
@@ -207,6 +235,15 @@ class CdrCompleteRequest(BaseModel):
     disposition: Literal["ANSWERED", "NO_ANSWER", "BUSY", "FAILED"]
     duration_sec: int = Field(default=0, ge=0)
     billsec: int = Field(default=0, ge=0)
+
+
+class GuestLinkCreateRequest(BaseModel):
+    host: str | None = Field(default=None, max_length=128)
+    ttl_seconds: int = Field(default=600, ge=30, le=600)
+
+
+class GuestLinkAcceptRequest(BaseModel):
+    host: str | None = Field(default=None, max_length=128)
 
 
 # -------------------- Health --------------------
@@ -748,7 +785,7 @@ def route_resolve_post(payload: RouteResolveRequest, conn: Connection = Depends(
 @app.get("/api/v1/cdrs")
 def list_cdrs(
     limit: int = Query(default=50, ge=1, le=500),
-    route_decision: Literal["ROUTE_FREE_IP", "ROUTE_MOCK_CARRIER", "ROUTE_FAILOVER_CARRIER"] | None = Query(default=None),
+    route_decision: Literal["ROUTE_FREE_IP", "ROUTE_MOCK_CARRIER", "ROUTE_FAILOVER_CARRIER", "ROUTE_GUEST_WEB_IP"] | None = Query(default=None),
     conn: Connection = Depends(get_conn),
 ) -> list[dict[str, Any]]:
     if route_decision:
@@ -802,6 +839,85 @@ def mark_cdr_failover(payload: CdrFailoverRequest, conn: Connection = Depends(ge
     return updated
 
 
+# -------------------- Phase 7: Ephemeral 1-Tap Guest Call Links --------------------
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+@app.post("/api/v1/guest-links", status_code=status.HTTP_201_CREATED)
+def api_create_guest_link(
+    payload: GuestLinkCreateRequest,
+    request: Request,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    settings = get_settings()
+    cli_row = conn.execute(
+        """
+        SELECT number_e164 FROM virtual_numbers
+        WHERE subscriber_id = %s AND is_default_cli = TRUE
+        LIMIT 1
+        """,
+        (sub["id"],),
+    ).fetchone()
+    caller_cli = cli_row["number_e164"] if cli_row else sub["account_code"]
+    host = payload.host or request.headers.get("host") or settings.host_lan_ip
+    with conn.transaction():
+        return create_guest_link(conn, sub, caller_cli, host, payload.ttl_seconds)
+
+
+@app.post("/api/v1/guest-links/cleanup")
+def api_cleanup_guest_links(conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    with conn.transaction():
+        cleaned = cleanup_expired_guest_links(conn)
+    return {"expired_cleaned_count": len(cleaned), "cleaned_users": cleaned}
+
+
+@app.get("/api/v1/guest-links/{token}")
+def api_get_guest_link(
+    token: str,
+    request: Request,
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    guest_rate_limiter.check(_client_ip(request))
+    with conn.transaction():
+        return get_guest_link_public(conn, token)
+
+
+@app.post("/api/v1/guest-links/{token}/accept")
+def api_accept_guest_link(
+    token: str,
+    request: Request,
+    payload: GuestLinkAcceptRequest | None = None,
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    guest_rate_limiter.check(_client_ip(request))
+    host = (payload.host if payload and payload.host else None) or request.headers.get("host") or "localhost"
+    with conn.transaction():
+        return accept_guest_link(conn, token, host)
+
+
+@app.post("/api/v1/guest-links/{token}/complete")
+def api_complete_guest_link(
+    token: str,
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    with conn.transaction():
+        row = complete_guest_link(conn, token=token)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Guest call link not found")
+    return {
+        "token": row["token"],
+        "status": row["status"],
+        "guest_sip_user": row["guest_sip_user"],
+    }
+
+
 @app.post("/api/v1/cdrs/complete")
 def finalize_cdr(payload: CdrCompleteRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
     with conn.transaction():
@@ -811,3 +927,82 @@ def finalize_cdr(payload: CdrCompleteRequest, conn: Connection = Depends(get_con
     updated["cost_per_min_inr"] = float(updated["cost_per_min_inr"])
     updated["estimated_cost_inr"] = float(updated["estimated_cost_inr"])
     return updated
+
+
+# -------------------- Phase 7: Ephemeral 1-Tap Guest Call Links --------------------
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+@app.post("/api/v1/guest-links", status_code=status.HTTP_201_CREATED)
+def api_create_guest_link(
+    payload: GuestLinkCreateRequest,
+    request: Request,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    settings = get_settings()
+    cli_row = conn.execute(
+        """
+        SELECT number_e164 FROM virtual_numbers
+        WHERE subscriber_id = %s AND is_default_cli = TRUE
+        LIMIT 1
+        """,
+        (sub["id"],),
+    ).fetchone()
+    caller_cli = cli_row["number_e164"] if cli_row else sub["account_code"]
+    host = payload.host or request.headers.get("host") or settings.host_lan_ip
+    with conn.transaction():
+        return create_guest_link(conn, sub, caller_cli, host, payload.ttl_seconds)
+
+
+@app.post("/api/v1/guest-links/cleanup")
+def api_cleanup_guest_links(conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    with conn.transaction():
+        cleaned = cleanup_expired_guest_links(conn)
+    return {"expired_cleaned_count": len(cleaned), "cleaned_users": cleaned}
+
+
+@app.get("/api/v1/guest-links/{token}")
+def api_get_guest_link(
+    token: str,
+    request: Request,
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    guest_rate_limiter.check(_client_ip(request))
+    with conn.transaction():
+        return get_guest_link_public(conn, token)
+
+
+@app.post("/api/v1/guest-links/{token}/accept")
+def api_accept_guest_link(
+    token: str,
+    request: Request,
+    payload: GuestLinkAcceptRequest | None = None,
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    guest_rate_limiter.check(_client_ip(request))
+    host = (payload.host if payload and payload.host else None) or request.headers.get("host") or "localhost"
+    with conn.transaction():
+        return accept_guest_link(conn, token, host)
+
+
+@app.post("/api/v1/guest-links/{token}/complete")
+def api_complete_guest_link(
+    token: str,
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    with conn.transaction():
+        row = complete_guest_link(conn, token=token)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Guest call link not found")
+    return {
+        "token": row["token"],
+        "status": row["status"],
+        "guest_sip_user": row["guest_sip_user"],
+    }

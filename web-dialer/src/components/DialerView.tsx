@@ -3,7 +3,10 @@
 import { useEffect, useState } from "react";
 import {
   Activity,
+  Check,
+  Copy,
   Delete,
+  Link2,
   Mic,
   MicOff,
   Pause,
@@ -16,7 +19,7 @@ import {
   Wifi,
 } from "lucide-react";
 import { api } from "@/lib/api";
-import type { CdrRecord, RouteResolution, VirtualNumber } from "@/lib/types";
+import type { CdrRecord, GuestLinkCreated, RouteResolution, VirtualNumber } from "@/lib/types";
 import type { SipPhoneApi } from "@/lib/useSipPhone";
 
 interface DialerViewProps {
@@ -70,6 +73,37 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
   const [activeCdr, setActiveCdr] = useState<CdrRecord | null>(null);
   const [callError, setCallError] = useState<string | null>(null);
   const [switchingCli, setSwitchingCli] = useState(false);
+  const [guestLink, setGuestLink] = useState<GuestLinkCreated | null>(null);
+  const [creatingLink, setCreatingLink] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [guestStatus, setGuestStatus] = useState<string>("");
+
+  const handleCreateGuestLink = async () => {
+    setCreatingLink(true);
+    setCopiedLink(false);
+    setCallError(null);
+    try {
+      const host = window.location.hostname || "localhost";
+      const created = await api.createGuestLink(host, 600);
+      setGuestLink(created);
+      setGuestStatus("Waiting for guest to open & tap Answer Call…");
+    } catch (err) {
+      setCallError(err instanceof Error ? err.message : "Failed to create guest call link");
+    } finally {
+      setCreatingLink(false);
+    }
+  };
+
+  const handleCopyGuestLink = async () => {
+    if (!guestLink) return;
+    try {
+      await navigator.clipboard.writeText(guestLink.url);
+    } catch {
+      // Clipboard API may be blocked in headless contexts
+    }
+    setCopiedLink(true);
+    window.setTimeout(() => setCopiedLink(false), 2000);
+  };
 
   // Live Private ENUM route preview (log_cdr=false so typing doesn't pollute CDRs)
   useEffect(() => {
@@ -294,19 +328,62 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
           )}
         </button>
 
-        <div className="mt-5 pt-4 border-t border-slate-100">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400 mb-2">Quick Lab Targets</p>
-          <div className="flex flex-wrap gap-1.5">
-            {QUICK_TARGETS.map((item) => (
-              <button
-                key={item.value}
-                type="button"
-                onClick={() => setTarget(item.value)}
-                className="px-2.5 py-1 text-xs rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 transition tabular-nums"
-              >
-                {item.label}
-              </button>
-            ))}
+        <div className="mt-5 pt-4 border-t border-slate-100 space-y-3">
+          <button
+            type="button"
+            data-testid="create-guest-link-btn"
+            onClick={() => void handleCreateGuestLink()}
+            disabled={creatingLink || phone.registrationStatus !== "REGISTERED"}
+            className="w-full py-2.5 px-3 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold flex items-center justify-center gap-2 transition disabled:opacity-50"
+          >
+            <Link2 className="w-4 h-4" />
+            {creatingLink ? "Generating 1-Tap Link…" : "Create 1-Tap Free Call Link"}
+          </button>
+
+          {guestLink && (
+            <div data-testid="guest-link-panel" className="rounded-xl border border-blue-200 bg-slate-50 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-blue-700">
+                  1-Tap Guest Link (10 min · ₹0)
+                </span>
+                <span className="text-[11px] font-mono text-slate-500">
+                  exp {new Date(guestLink.expires_at).toLocaleTimeString()}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  readOnly
+                  data-testid="guest-link-url"
+                  value={guestLink.url}
+                  className="flex-1 min-w-0 px-2.5 py-1.5 text-[11px] font-mono bg-white border border-slate-200 rounded-lg text-slate-800"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleCopyGuestLink()}
+                  className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-medium text-slate-700 flex items-center gap-1 shrink-0"
+                >
+                  {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedLink ? "Copied" : "Copy Link"}
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500">{guestStatus}</p>
+            </div>
+          )}
+
+          <div>
+            <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400 mb-2">Quick Lab Targets</p>
+            <div className="flex flex-wrap gap-1.5">
+              {QUICK_TARGETS.map((item) => (
+                <button
+                  key={item.value}
+                  type="button"
+                  onClick={() => setTarget(item.value)}
+                  className="px-2.5 py-1 text-xs rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 transition tabular-nums"
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       </section>
@@ -377,6 +454,8 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
                   <span>
                     {(activeCdr.final_route ?? activeCdr.route_decision) === "ROUTE_FAILOVER_CARRIER"
                       ? "IP Offline → Auto-Switched to Carrier"
+                      : (activeCdr.final_route ?? activeCdr.route_decision) === "ROUTE_GUEST_WEB_IP"
+                      ? "Guest Web IP ₹0"
                       : (activeCdr.final_route ?? activeCdr.route_decision) === "ROUTE_FREE_IP"
                       ? "Free IP ₹0"
                       : "Mock Carrier Direct"}
