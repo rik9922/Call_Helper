@@ -407,3 +407,30 @@ Result: **No rule relaxation required.** Coturn 4.19 lets `allowed-peer-ip=${EXT
   - `1001` relay usage: `rp=608, rb=56264, sp=593, sb=53069` (peer: `rp=589, rb=48001, sp=603, sb=53371`)
   - `1002` relay usage: `rp=679, rb=54954, sp=547, sb=45873` (peer: `rp=543, rb=43418, sp=672, sb=54044`)
 - **Mid-call `Restart ICE` note:** Triggered on Call A over DERP, which coincided with a transient Wireless ADB drop (`adb: device offline`) closing the CDP session while the audio call remained bridged (`#176` completed cleanly at `60s` `ANSWERED`, `₹0.0000`). A dedicated non-ADB drop/recovery measurement remains optional for a future field run over direct WireGuard UDP.
+
+---
+
+## 14. Phase 14: ₹0 Local `real_sip` Trunk & Safety Guardrail Validation
+
+> **Scope note:** Per user choice to stay **100% ₹0 with zero external carrier signup**, this validation exercised the **real `TRUNK_MODE=real_sip` code path** (`real-pstn-trunk`, `PSTN_ALLOWLIST_CSV`, Asterisk `sub-check-pstn-allowlist`, `Dial(..., L(LIMIT_MS))` hard cutoff, `PSTN_DAILY_BUDGET_MINUTES`, `rtp_timeout=30`, `ROUTE_REAL_PSTN`, `ROUTE_BLOCKED_PSTN`, and `failover_real_pstn`) by temporarily pointing `REAL_SIP_HOST=172.28.0.40:5060` (`callhelper-mock-carrier`) as a local loopback carrier peer. `infra/.env` was reverted to `TRUNK_MODE=mock` immediately afterward.
+
+### 14.1 Pre-Flight Hardening Applied
+- **`infra/docker-compose.yml`:** Passed `PSTN_ALLOWLIST_CSV` into `asterisk-core` so Asterisk independently enforces the allowlist without trusting `control-api` alone.
+- **`infra/asterisk-core/entrypoint.sh`:** Added `rtp_timeout=30`, `rtp_timeout_hold=300`, `timers=yes`, `timers_min_se=90`, `timers_sess_expires=1800`, and switched codec priority to `allow=opus,ulaw,alaw` on `[real-pstn-trunk]` for native ARM64 Opus passthrough (keeping G.711 fallback for G.711-only carriers).
+- **`infra/asterisk-core/config/extensions.conf`:** Added `[sub-check-pstn-allowlist]` (`FILTER` + `SHIFT` exact-match loop against `ENV(PSTN_ALLOWLIST_CSV)`) before **every** `Dial()` to `real-pstn-trunk` (both `real_pstn` and `failover_real_pstn`) plus `L(${LIMIT_MS})` hard cutoff on real-PSTN failover. *(Fixed a live bug caught during Test 2: `FIELDNUM(ALLOW_CSV,\x2C,...)` returned `0` inside Asterisk 22 dialplan, blocking even allowlisted calls; replacing it with `SHIFT(ALLOW_CSV)` resolved exact matching cleanly.)*
+- **`control-api/app/router_logic.py`:** Gated Phase 6 auto-failover in `real_sip` mode behind allowlist + daily budget checks, and counted `ROUTE_FAILOVER_CARRIER` (`metadata->>'real_pstn' = 'true'`) seconds toward `PSTN_DAILY_BUDGET_MINUTES`. *(Note: `control-api/app/config.py` clamps `PSTN_MAX_CALL_SECONDS` to a minimum floor of `15 s`.)*
+
+### 14.2 Measured Live Verification Results (`web-dialer/scripts/test-phase14-pstn-guardrails.mjs`)
+
+| Test | Scenario | WebRTC Telemetry (`audio/opus`) | Postgres CDR | Result |
+| --- | --- | --- | --- | --- |
+| **UI Badge** | Top bar in `real_sip` mode | — | — | **PASS** — `Trunk: Live PSTN (Allowlist Protected)` |
+| **Test 1a** | API resolve non-allowlisted `+919999888877` | — | `#185 \| 1001 \| +919999888877 \| ROUTE_BLOCKED_PSTN \| FAILED \| PSTN_NUMBER_NOT_ALLOWLISTED` | **PASS** — HTTP `403` |
+| **Test 1b** | Live WebRTC dial non-allowlisted `+919999000003` | Never reached `ESTABLISHED` | `#186 \| 1001 \| +919999000003 \| ROUTE_BLOCKED_PSTN \| FAILED \| PSTN_NUMBER_NOT_ALLOWLISTED \| 0s` | **PASS** — blocked before carrier |
+| **Test 2** | Direct allowlisted `1001 → +919999000001` (`real-pstn-trunk`) | `ice=connected`, `rtt=1 ms`, `jitter=0 ms`, **`loss=0%`**, `tx=300 (+250)`, `rx=274 (+250)` | `#187 \| 1001 \| +919999000001 \| ROUTE_REAL_PSTN \| ANSWERED \| 6s \| ₹0.0350` | **PASS** |
+| **Test 3** | IP-OFF auto-failover `1001 → +918000001002 → +919999000002` | `ice=connected`, `rtt=0 ms`, `jitter=1 ms`, **`loss=0%`**, `tx=300 (+250)`, `rx=284 (+250)` (`4,126 ms` ring-to-answer) | `#188 \| 1001 \| +918000001002 \| ROUTE_FREE_IP → ROUTE_FAILOVER_CARRIER \| IP_OFFLINE_UNAVAILABLE \| failover_ms=15 \| real_pstn=true \| ANSWERED \| 6s \| ₹0.0350` | **PASS** (`daily_used_seconds=12`) |
+| **Test 4** | Live `Dial(..., L(15000))` hard auto-cutoff (no Hangup click) | `ice=connected`, `rtt=1 ms`, `jitter=2 ms`, **`loss=0%`**, `tx=200 (+150)`, `rx=175 (+150)` | `#189 \| 1001 \| +919999000001 \| ROUTE_REAL_PSTN \| ANSWERED \| 15s \| ₹0.0875` | **PASS** — cut off at **`15,018 ms`**, `0 active channels` |
+| **Log Audit** | `INTERNAL_API_TOKEN` & `SIP_PASS_*` scan (`asterisk-core` + `control-api`) | — | — | **PASS** — `0` leak hits |
+
+- **Trunk OPTIONS qualify (live `real_sip`):** `real-pstn-trunk/sip:172.28.0.40:5060 Avail 1.387 ms`, `rtp_timeout=30` verified live.
+- **Note on real cellular SIM termination:** When an external SIP-to-PSTN carrier account (e.g., Twilio Elastic SIP Trunking or Plivo Zentrunk) is later entered in local gitignored `infra/.env`, the exact same `TRUNK_MODE=real_sip` code path, allowlist lock, `L(...)` cutoff, `rtp_timeout=30`, and daily budget circuit breaker activate automatically with zero code changes.

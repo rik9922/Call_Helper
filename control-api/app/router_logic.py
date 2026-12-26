@@ -33,7 +33,13 @@ def get_daily_real_pstn_used_seconds(conn: Connection) -> int:
         """
         SELECT COALESCE(SUM(billsec), 0)::int AS used_sec
         FROM call_detail_records
-        WHERE COALESCE(final_route, route_decision) = 'ROUTE_REAL_PSTN'
+        WHERE (
+            COALESCE(final_route, route_decision) = 'ROUTE_REAL_PSTN'
+            OR (
+                COALESCE(final_route, route_decision) = 'ROUTE_FAILOVER_CARRIER'
+                AND COALESCE(metadata->>'real_pstn', 'false') = 'true'
+            )
+        )
           AND started_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
         """
     ).fetchone()
@@ -260,16 +266,34 @@ def resolve_route(
             ).fetchone()
             if sub_fb and sub_fb["fallback_pstn_number"]:
                 fb_norm = normalize_number(sub_fb["fallback_pstn_number"])
-                fallback_number = fb_norm
-                fallback_sip_target = f"sip:{fb_norm}@{settings.mock_carrier_trunk}"
-                fallback_dial_target = f"PJSIP/{fb_norm}@{settings.mock_carrier_trunk}"
-                fallback_route = {
-                    "route_decision": "ROUTE_FAILOVER_CARRIER",
-                    "target": fb_norm,
-                    "sip_target": fallback_sip_target,
-                    "dial_target": fallback_dial_target,
-                    "cost_per_min_inr": float(carrier_rate),
-                }
+                if settings.trunk_mode == "real_sip":
+                    used_sec = get_daily_real_pstn_used_seconds(conn)
+                    budget_sec = settings.pstn_daily_budget_minutes * 60
+                    if fb_norm in get_pstn_allowlist() and used_sec < budget_sec:
+                        real_host = settings.real_sip_host or "real-pstn-trunk"
+                        fallback_number = fb_norm
+                        fallback_sip_target = f"sip:{fb_norm}@{real_host}"
+                        fallback_dial_target = f"PJSIP/{fb_norm}@real-pstn-trunk"
+                        fallback_route = {
+                            "route_decision": "ROUTE_FAILOVER_CARRIER",
+                            "target": fb_norm,
+                            "sip_target": fallback_sip_target,
+                            "dial_target": fallback_dial_target,
+                            "max_call_seconds": settings.pstn_max_call_seconds,
+                            "cost_per_min_inr": float(carrier_rate),
+                            "real_pstn": True,
+                        }
+                else:
+                    fallback_number = fb_norm
+                    fallback_sip_target = f"sip:{fb_norm}@{settings.mock_carrier_trunk}"
+                    fallback_dial_target = f"PJSIP/{fb_norm}@{settings.mock_carrier_trunk}"
+                    fallback_route = {
+                        "route_decision": "ROUTE_FAILOVER_CARRIER",
+                        "target": fb_norm,
+                        "sip_target": fallback_sip_target,
+                        "dial_target": fallback_dial_target,
+                        "cost_per_min_inr": float(carrier_rate),
+                    }
             reachability = _probe_pjsip_reachability(local_user)
         else:
             reachability = {"online": True, "state": "peered_voip", "source": "private_enum"}
@@ -454,7 +478,11 @@ def resolve_route(
         "reachability": reachability,
         "ip_online": bool(reachability["online"]) if reachability["online"] is not None else None,
         "trunk_mode": settings.trunk_mode,
-        "max_call_seconds": settings.pstn_max_call_seconds if decision == "ROUTE_REAL_PSTN" else None,
+        "max_call_seconds": (
+            settings.pstn_max_call_seconds
+            if (decision == "ROUTE_REAL_PSTN" or (fallback_route and fallback_route.get("real_pstn")))
+            else None
+        ),
     }
 
 
@@ -488,8 +516,15 @@ def record_failover(
         started_at = started_at.replace(tzinfo=timezone.utc)
     failover_ms = max(0, int((now - started_at).total_seconds() * 1000))
     sip_target = fallback_sip_target or f"sip:{fallback_target}@{settings.mock_carrier_trunk}"
+    is_real_pstn = (
+        settings.trunk_mode == "real_sip"
+        and bool(fallback_sip_target)
+        and not fallback_sip_target.endswith(f"@{settings.mock_carrier_trunk}")
+    )
     meta = dict(row["metadata"] or {})
     meta.update({"failover_reason": reason, "fallback_target": fallback_target, "failover_ms": failover_ms})
+    if is_real_pstn:
+        meta["real_pstn"] = "true"
 
     updated = conn.execute(
         """

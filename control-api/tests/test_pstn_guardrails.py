@@ -152,3 +152,91 @@ def test_real_sip_daily_budget_circuit_breaker(client: TestClient, real_sip_sett
     )
     assert res.status_code == 403
     assert res.json()["detail"]["code"] == "PSTN_DAILY_BUDGET_EXCEEDED"
+
+
+def test_real_sip_failover_skips_non_allowlisted_fallback(client: TestClient, real_sip_settings, internal_headers):
+    _s, cids = real_sip_settings
+    cid = f"pytest-fb-skip-{uuid.uuid4().hex[:6]}"
+    cids.append(cid)
+
+    res = client.get(
+        "/api/v1/route/resolve",
+        headers=internal_headers,
+        params={"target": "1002", "caller": "1001", "call_id": cid},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["route_decision"] == "ROUTE_FREE_IP"
+    assert body["fallback_number"] == ""
+    assert body["fallback_dial_target"] == ""
+    assert body["fallback_route"] is None
+
+
+def test_real_sip_failover_routes_allowlisted_fallback_with_limit(client: TestClient, real_sip_settings, internal_headers):
+    _s, cids = real_sip_settings
+    cid = f"pytest-fb-allow-{uuid.uuid4().hex[:6]}"
+    cids.append(cid)
+
+    pool = init_pool()
+    with pool.connection() as conn:
+        orig_row = conn.execute(
+            "SELECT fallback_pstn_number FROM subscribers WHERE account_code = '1002'"
+        ).fetchone()
+        orig_fb = orig_row["fallback_pstn_number"] if orig_row else None
+        with conn.transaction():
+            conn.execute(
+                "UPDATE subscribers SET fallback_pstn_number = '+919111222333' WHERE account_code = '1002'"
+            )
+    try:
+        res = client.get(
+            "/api/v1/route/resolve",
+            headers=internal_headers,
+            params={"target": "1002", "caller": "1001", "call_id": cid},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["route_decision"] == "ROUTE_FREE_IP"
+        assert body["fallback_dial_target"] == "PJSIP/+919111222333@real-pstn-trunk"
+        assert body["max_call_seconds"] == 180
+        assert body["fallback_route"]["real_pstn"] is True
+    finally:
+        with pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(
+                    "UPDATE subscribers SET fallback_pstn_number = %s WHERE account_code = '1002'",
+                    (orig_fb,),
+                )
+
+
+def test_real_sip_failover_minutes_count_toward_daily_budget(client: TestClient, real_sip_settings, internal_headers):
+    s, cids = real_sip_settings
+    s.pstn_daily_budget_minutes = 2  # 120s limit
+    cid_seed = f"pytest-fb-bseed-{uuid.uuid4().hex[:6]}"
+    cid_over = f"pytest-fb-bover-{uuid.uuid4().hex[:6]}"
+    cids.extend([cid_seed, cid_over])
+
+    pool = init_pool()
+    with pool.connection() as conn:
+        with conn.transaction():
+            conn.execute(
+                """
+                INSERT INTO call_detail_records (
+                    call_id, caller_account, caller_cli, callee_raw, callee_normalized,
+                    route_decision, attempted_route, final_route, sip_target,
+                    cost_per_min_inr, estimated_cost_inr, disposition, duration_sec, billsec, metadata
+                )
+                VALUES (%s, '1001', '+918000001001', '1002', '1002',
+                        'ROUTE_FAILOVER_CARRIER', 'ROUTE_FREE_IP', 'ROUTE_FAILOVER_CARRIER',
+                        'sip:+919111222333@example-trunk.sip.invalid',
+                        0.3500, 0.7000, 'ANSWERED', 120, 120, '{"real_pstn": "true"}'::jsonb)
+                """,
+                (cid_seed,),
+            )
+
+    res = client.get(
+        "/api/v1/route/resolve",
+        headers=internal_headers,
+        params={"target": "+919111222333", "caller": "1001", "call_id": cid_over},
+    )
+    assert res.status_code == 403
+    assert res.json()["detail"]["code"] == "PSTN_DAILY_BUDGET_EXCEEDED"

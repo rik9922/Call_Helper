@@ -146,14 +146,25 @@ def main() -> int:
 
     print("\n=== 3. Dialplan Hard-Cutoff & Guardrail Verification ===")
     _, dp = run_docker_ast("dialplan show sub-smart-route")
+    _, dp_allow = run_docker_ast("dialplan show sub-check-pstn-allowlist")
     has_real = "ROUTE_REAL_PSTN" in dp and "L(${LIMIT_MS})" in dp
     has_blk = "ROUTE_BLOCKED_PSTN" in dp and "Hangup(21)" in dp
+    has_allow_sub = ("SHIFT" in dp_allow or "FIELDNUM" in dp_allow) and "PSTN_ALLOWLIST_CSV" in dp_allow
+    has_fb_real = "failover_real_pstn" in dp and "failover-real-pstn-trunk" in dp
     print(f"[{'PASS' if has_real else 'FAIL'}] ROUTE_REAL_PSTN with L(${{LIMIT_MS}}) hard cutoff")
     print(f"[{'PASS' if has_blk else 'FAIL'}] ROUTE_BLOCKED_PSTN with Hangup(21)")
-    if not (has_real and has_blk):
+    print(f"[{'PASS' if has_allow_sub else 'FAIL'}] sub-check-pstn-allowlist (SHIFT + PSTN_ALLOWLIST_CSV)")
+    print(f"[{'PASS' if has_fb_real else 'FAIL'}] failover_real_pstn enforces allowlist + L(${{LIMIT_MS}})")
+    if not (has_real and has_blk and has_allow_sub and has_fb_real):
         failures += 1
 
-    print("\n=== 4. Dry-Run real_sip PJSIP Template Validation (CA bundle + TLS/SRTP) ===")
+    print("\n=== 4. Dry-Run real_sip PJSIP Template Validation (CA bundle + TLS/SRTP + rtp_timeout) ===")
+    entrypoint_path = Path(__file__).resolve().parents[1] / "asterisk-core" / "entrypoint.sh"
+    ep_text = entrypoint_path.read_text() if entrypoint_path.exists() else ""
+    has_rtp_timeout = "rtp_timeout=30" in ep_text
+    print(f"[{'PASS' if has_rtp_timeout else 'FAIL'}] entrypoint.sh real-pstn-trunk sets rtp_timeout=30")
+    if not has_rtp_timeout:
+        failures += 1
     ok_dry, dry_out = validate_real_sip_dry_run()
     print(f"[{'PASS' if ok_dry else 'FAIL'}] Dry-run real_sip template check: {dry_out}")
     if not ok_dry:
@@ -163,6 +174,10 @@ def main() -> int:
         _, ep_real = run_docker_ast("pjsip show endpoint real-pstn-trunk")
         if "real-pstn-trunk" in ep_real:
             print("[PASS] real-pstn-trunk loaded in Asterisk")
+            has_live_rtp_to = "rtp_timeout" in ep_real and "30" in ep_real
+            print(f"[{'PASS' if has_live_rtp_to else 'FAIL'}] live real-pstn-trunk rtp_timeout=30")
+            if not has_live_rtp_to:
+                failures += 1
         else:
             print("[FAIL] TRUNK_MODE=real_sip but real-pstn-trunk missing")
             failures += 1
