@@ -27,7 +27,14 @@ class Settings:
         self.default_idle_reclaim_minutes: int = int(
             os.environ.get("DEFAULT_IDLE_RECLAIM_MINUTES", "1440")
         )
+        self.network_mode: str = os.environ.get("NETWORK_MODE", "lan").lower()
         self.host_lan_ip: str = os.environ.get("HOST_LAN_IP", "127.0.0.1")
+        self.host_tailscale_ip: str = os.environ.get("HOST_TAILSCALE_IP", "")
+        self.external_media_ip: str = (
+            self.host_tailscale_ip
+            if self.network_mode == "tailscale" and self.host_tailscale_ip
+            else os.environ.get("EXTERNAL_MEDIA_IP") or self.host_lan_ip
+        )
         self.asterisk_wss_port: int = int(os.environ.get("ASTERISK_WSS_PORT", "8089"))
         self.turn_realm: str = os.environ.get("TURN_REALM", self.sip_domain)
         self.turn_auth_secret: str = os.environ.get("TURN_AUTH_SECRET", "")
@@ -39,12 +46,13 @@ class Settings:
             for acct in ("1001", "1002", "1003")
             if os.environ.get(f"SIP_PASS_{acct}")
         }
+        default_cors = (
+            f"https://localhost:3000,https://127.0.0.1:3000,https://{self.host_lan_ip}:3000,http://localhost:3000"
+            + (f",https://{self.host_tailscale_ip}:3000" if self.host_tailscale_ip else "")
+        )
         self.cors_origins: list[str] = [
             o.strip()
-            for o in os.environ.get(
-                "CORS_ORIGINS",
-                f"https://localhost:3000,https://127.0.0.1:3000,https://{self.host_lan_ip}:3000,http://localhost:3000",
-            ).split(",")
+            for o in os.environ.get("CORS_ORIGINS", default_cors).split(",")
             if o.strip()
         ]
 

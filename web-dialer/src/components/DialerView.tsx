@@ -574,7 +574,15 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
           </div>
 
           <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-            <span>Candidate pair: <code className="font-mono text-slate-700">{phone.telemetry.candidatePairType}</code></span>
+            <span>
+              ICE policy: <code className="font-mono font-semibold text-slate-700">{phone.iceTransportPolicy}</code> · Candidate:{" "}
+              <code data-testid="tel-candidate-pair" className="font-mono text-slate-700">
+                {phone.telemetry.candidatePairType}
+              </code>
+              {phone.telemetry.turnServer !== "-" && (
+                <> · TURN: <code className="font-mono text-indigo-700">{phone.telemetry.turnServer}</code></>
+              )}
+            </span>
             <span>WSS: <code className="font-mono text-slate-700">{phone.wssUrl || "not connected"}</code></span>
           </div>
         </section>

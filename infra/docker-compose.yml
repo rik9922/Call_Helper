@@ -42,7 +42,10 @@ services:
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/etc/coturn/entrypoint.sh"]
     environment:
+      NETWORK_MODE: ${NETWORK_MODE:-lan}
       HOST_LAN_IP: ${HOST_LAN_IP}
+      HOST_TAILSCALE_IP: ${HOST_TAILSCALE_IP:-}
+      EXTERNAL_MEDIA_IP: ${EXTERNAL_MEDIA_IP:-${HOST_LAN_IP}}
       TURN_REALM: ${TURN_REALM}
       TURN_AUTH_SECRET: ${TURN_AUTH_SECRET}
     ports:
@@ -73,7 +76,9 @@ services:
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/opt/callhelper/entrypoint.sh"]
     environment:
-      HOST_LAN_IP: ${HOST_LAN_IP}
+      NETWORK_MODE: ${NETWORK_MODE:-lan}
+      HOST_LAN_IP: ${EXTERNAL_MEDIA_IP:-${HOST_LAN_IP}}
+      HOST_TAILSCALE_IP: ${HOST_TAILSCALE_IP:-}
       SIP_DOMAIN: ${SIP_DOMAIN}
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -228,7 +233,10 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_HOST: 172.28.0.10
       POSTGRES_PORT: "5432"
+      NETWORK_MODE: ${NETWORK_MODE:-lan}
       HOST_LAN_IP: ${HOST_LAN_IP}
+      HOST_TAILSCALE_IP: ${HOST_TAILSCALE_IP:-}
+      EXTERNAL_MEDIA_IP: ${EXTERNAL_MEDIA_IP:-${HOST_LAN_IP}}
       SIP_DOMAIN: ${SIP_DOMAIN}
       SIP_PASS_1001: ${SIP_PASS_1001}
       SIP_PASS_1002: ${SIP_PASS_1002}

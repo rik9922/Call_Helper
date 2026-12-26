@@ -451,6 +451,13 @@ def get_sip_credentials(
         )
 
     ws_host = (host or "localhost").split(":")[0].strip() or "localhost"
+    # Use advertised LAN/Tailscale IP for STUN/TURN so USB-attached phones can reach
+    # UDP 3478 + relay ports 49160-49200 even when WSS/HTTPS travels over localhost tunnels.
+    ice_host = (
+        settings.external_media_ip
+        if ws_host in ("localhost", "127.0.0.1") and settings.external_media_ip not in ("", "127.0.0.1")
+        else ws_host
+    )
     # Ephemeral Coturn REST API credentials (RFC draft-uberti-behave-turn-rest-00)
     turn_username = f"{int(time.time()) + 3600}:{acct}"
     turn_credential = ""
@@ -468,15 +475,22 @@ def get_sip_credentials(
         "sip_domain": sip_realm,
         "sip_uri": f"sip:{sub['sip_username']}@{sip_realm}",
         "wss_url": f"wss://{ws_host}:{settings.asterisk_wss_port}/ws",
+        "network_mode": settings.network_mode,
+        "media_ip": ice_host,
         "ice_servers": [
-            {"urls": f"stun:{ws_host}:3478"},
+            {"urls": f"stun:{ice_host}:3478"},
             *(
                 [
                     {
-                        "urls": f"turn:{ws_host}:3478?transport=udp",
+                        "urls": f"turn:{ice_host}:3478?transport=udp",
                         "username": turn_username,
                         "credential": turn_credential,
-                    }
+                    },
+                    {
+                        "urls": f"turn:{ice_host}:3478?transport=tcp",
+                        "username": turn_username,
+                        "credential": turn_credential,
+                    },
                 ]
                 if turn_credential
                 else []

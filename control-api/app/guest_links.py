@@ -125,6 +125,11 @@ def _build_guest_sip_credentials(
 ) -> dict[str, Any]:
     settings = get_settings()
     ws_host = (host or "localhost").split(":")[0].strip() or "localhost"
+    ice_host = (
+        settings.external_media_ip
+        if ws_host in ("localhost", "127.0.0.1") and settings.external_media_ip not in ("", "127.0.0.1")
+        else ws_host
+    )
     turn_username = f"{int(time.time()) + 600}:{guest_sip_user}"
     turn_credential = ""
     if settings.turn_auth_secret:
@@ -142,14 +147,19 @@ def _build_guest_sip_credentials(
         "sip_uri": f"sip:{guest_sip_user}@{sip_realm}",
         "wss_url": f"wss://{ws_host}:{settings.asterisk_wss_port}/ws",
         "ice_servers": [
-            {"urls": f"stun:{ws_host}:3478"},
+            {"urls": f"stun:{ice_host}:3478"},
             *(
                 [
                     {
-                        "urls": f"turn:{ws_host}:3478?transport=udp",
+                        "urls": f"turn:{ice_host}:3478?transport=udp",
                         "username": turn_username,
                         "credential": turn_credential,
-                    }
+                    },
+                    {
+                        "urls": f"turn:{ice_host}:3478?transport=tcp",
+                        "username": turn_username,
+                        "credential": turn_credential,
+                    },
                 ]
                 if turn_credential
                 else []

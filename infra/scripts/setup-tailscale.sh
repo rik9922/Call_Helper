@@ -1,51 +1,109 @@
 #!/usr/bin/env bash
-# Call_Helper — Cross-Wi-Fi Setup Helper using Tailscale (₹0, no VPS, WireGuard P2P UDP)
+# Call_Helper Phase 8 — Dual-Network Setup Helper (NETWORK_MODE=lan|tailscale)
+# ₹0, zero VPS, WireGuard P2P UDP via Tailscale + automatic mkcert SAN sync.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CERT_DIR="${REPO_ROOT}/infra/certs"
+ENV_FILE="${REPO_ROOT}/infra/.env"
+MODE="${1:-${NETWORK_MODE:-lan}}"
 WIFI_IP="$(ipconfig getifaddr en0 2>/dev/null || echo "127.0.0.1")"
+TS_IP=""
 
-echo "=== Call_Helper Cross-Wi-Fi Tailscale Setup (₹0) ==="
+echo "=== Call_Helper Dual-Network Setup (mode=${MODE}) ==="
 
-if ! command -v tailscale >/dev/null 2>&1; then
-  echo "Tailscale CLI not found."
-  echo "Install free personal plan via Homebrew:"
-  echo "  brew install --cask tailscale"
-  echo "Then open Tailscale.app, sign in on your Mac and SIM-less phone, and re-run this script."
+if command -v tailscale >/dev/null 2>&1; then
+  TS_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
+fi
+
+if [[ "${MODE}" == "tailscale" ]]; then
+  if ! command -v tailscale >/dev/null 2>&1; then
+    echo "ERROR: tailscale CLI not found. Install via: brew install tailscale"
+    exit 1
+  fi
+  if [[ -z "${TS_IP}" ]]; then
+    echo "Tailscale is installed but not logged in yet."
+    echo "Run once in your terminal: sudo tailscaled (or brew services start tailscale) && tailscale up"
+    echo "Approve the browser login URL, then re-run: $0 tailscale"
+    exit 1
+  fi
+  EXTERNAL_MEDIA_IP="${TS_IP}"
+elif [[ "${MODE}" == "lan" ]]; then
+  EXTERNAL_MEDIA_IP="${WIFI_IP}"
+else
+  echo "Usage: $0 [lan|tailscale]"
   exit 1
 fi
 
-TS_IP="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
-if [[ -z "${TS_IP}" ]]; then
-  echo "Tailscale is installed but not connected. Run: tailscale up"
-  exit 1
+echo "Mac Wi-Fi IP:       ${WIFI_IP}"
+echo "Mac Tailscale IP:   ${TS_IP:-<not connected>}"
+echo "Selected MEDIA_IP:  ${EXTERNAL_MEDIA_IP}"
+
+# Regenerate mkcert certificate covering localhost, 127.0.0.1, LAN IP, and optional Tailscale IP
+SANS=("localhost" "127.0.0.1" "${WIFI_IP}")
+if [[ -n "${TS_IP}" && "${TS_IP}" != "${WIFI_IP}" ]]; then
+  SANS+=("${TS_IP}")
 fi
+SANS+=("::1")
 
-echo "Mac Wi-Fi IP:     ${WIFI_IP}"
-echo "Mac Tailscale IP: ${TS_IP}"
-
-echo "=== Regenerating mkcert TLS cert with Tailscale SAN ==="
+echo "=== Regenerating mkcert TLS cert with SANs: ${SANS[*]} ==="
 mkcert \
   -cert-file "${CERT_DIR}/localhost+lan.pem" \
   -key-file "${CERT_DIR}/localhost+lan-key.pem" \
-  localhost 127.0.0.1 "${WIFI_IP}" "${TS_IP}" ::1
+  "${SANS[@]}"
 
 echo "=== Verifying SANs ==="
 openssl x509 -in "${CERT_DIR}/localhost+lan.pem" -noout -text | grep -A 1 "Subject Alternative Name"
 
-echo "=== Updating HOST_LAN_IP / CORS hint (non-destructive) ==="
-echo "Keep infra/.env HOST_LAN_IP=${WIFI_IP} for same-Wi-Fi, or switch to ${TS_IP} for cross-Wi-Fi RTP testing."
-echo "Add https://${TS_IP}:3000 to CORS_ORIGINS if calling control-api directly."
+# Non-destructively update NETWORK_MODE, HOST_LAN_IP, HOST_TAILSCALE_IP, EXTERNAL_MEDIA_IP in infra/.env
+if [[ -f "${ENV_FILE}" ]]; then
+  python3 - "$ENV_FILE" "$MODE" "$WIFI_IP" "$TS_IP" "$EXTERNAL_MEDIA_IP" <<'PY'
+import pathlib, sys
 
-echo "=== Restarting TLS-terminating services ==="
-docker compose -f "${REPO_ROOT}/infra/docker-compose.yml" --env-file "${REPO_ROOT}/infra/.env" \
-  restart asterisk-core kamailio coturn
+env_path = pathlib.Path(sys.argv[1])
+mode, wifi_ip, ts_ip, ext_ip = sys.argv[2:6]
+updates = {
+    "NETWORK_MODE": mode,
+    "HOST_LAN_IP": wifi_ip,
+    "HOST_TAILSCALE_IP": ts_ip,
+    "EXTERNAL_MEDIA_IP": ext_ip,
+}
+lines = env_path.read_text().splitlines()
+seen = set()
+out = []
+for line in lines:
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#") and "=" in stripped:
+        key = stripped.split("=", 1)[0].strip()
+        if key in updates:
+            out.append(f"{key}={updates[key]}")
+            seen.add(key)
+            continue
+    out.append(line)
+for k, v in updates.items():
+    if k not in seen:
+        out.append(f"{k}={v}")
+env_path.write_text("\n".join(out) + "\n")
+PY
+  echo "Updated ${ENV_FILE} with NETWORK_MODE=${MODE}, EXTERNAL_MEDIA_IP=${EXTERNAL_MEDIA_IP}"
+fi
+
+echo "=== Recreating TLS / media services ==="
+docker compose -f "${REPO_ROOT}/infra/docker-compose.yml" --env-file "${ENV_FILE}" \
+  up -d --force-recreate asterisk-core coturn kamailio control-api
 
 echo ""
-echo "=== Remote SIM-less Phone Endpoints (over Tailscale) ==="
-echo "  WebRTC Dialer:  https://${TS_IP}:3000"
-echo "  Asterisk WSS:   wss://${TS_IP}:8089/ws"
-echo "  Kamailio SIP:   ${TS_IP}:5060 (UDP/TCP) | ${TS_IP}:5061 (TLS)"
-echo "  STUN/TURN:      stun:${TS_IP}:3478 | turn:${TS_IP}:3478"
-echo "  Install rootCA: $(mkcert -CAROOT)/rootCA.pem (copy once to phone trust store)"
+if [[ "${MODE}" == "tailscale" ]]; then
+  echo "=== Unplugged Cross-Wi-Fi Endpoints (NO adb reverse needed!) ==="
+  echo "  WebRTC Dialer:  https://${TS_IP}:3000"
+  echo "  Guest Links:    https://${TS_IP}:3000/c/<token>"
+  echo "  Asterisk WSS:   wss://${TS_IP}:8089/ws"
+  echo "  Kamailio SIP:   ${TS_IP}:5060 (UDP/TCP) | ${TS_IP}:5061 (TLS)"
+  echo "  STUN/TURN:      stun:${TS_IP}:3478 | turn:${TS_IP}:3478"
+  echo "  rootCA.pem:     $(mkcert -CAROOT)/rootCA.pem"
+else
+  echo "=== Local Wi-Fi LAN Endpoints ==="
+  echo "  WebRTC Dialer:  https://${WIFI_IP}:3000"
+  echo "  Asterisk WSS:   wss://${WIFI_IP}:8089/ws"
+  echo "  STUN/TURN:      stun:${WIFI_IP}:3478 | turn:${WIFI_IP}:3478"
+fi

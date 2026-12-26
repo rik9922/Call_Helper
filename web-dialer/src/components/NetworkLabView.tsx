@@ -85,6 +85,65 @@ export function NetworkLabView({ phone }: NetworkLabViewProps) {
       </section>
 
       <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">ICE Transport Policy (Strict-NAT / TURN Simulator)</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Switch to <strong>relay</strong> to simulate a strict symmetric NAT firewall where direct UDP is blocked and all RTP must traverse Coturn.
+            </p>
+          </div>
+          <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1">
+            <button
+              type="button"
+              data-testid="ice-policy-all"
+              onClick={() => phone.setIceTransportPolicy("all")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                phone.iceTransportPolicy === "all"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              all (Direct P2P / Host)
+            </button>
+            <button
+              type="button"
+              data-testid="ice-policy-relay"
+              onClick={() => phone.setIceTransportPolicy("relay")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                phone.iceTransportPolicy === "relay"
+                  ? "bg-indigo-600 text-white shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              relay (Force Coturn TURN)
+            </button>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-4 text-xs">
+          <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3">
+            <p className="text-[11px] uppercase tracking-wider text-slate-500 font-medium">Active Policy</p>
+            <p data-testid="lab-ice-policy" className="mt-1 font-mono font-semibold text-slate-900">{phone.iceTransportPolicy}</p>
+          </div>
+          <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3">
+            <p className="text-[11px] uppercase tracking-wider text-slate-500 font-medium">Selected Candidate Type</p>
+            <p data-testid="lab-candidate-types" className="mt-1 font-mono font-semibold text-slate-900">
+              {phone.telemetry.localCandidateType} ↔ {phone.telemetry.remoteCandidateType}
+            </p>
+          </div>
+          <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3">
+            <p className="text-[11px] uppercase tracking-wider text-slate-500 font-medium">Coturn Server</p>
+            <p data-testid="lab-turn-server" className="mt-1 font-mono text-[11px] text-slate-800 truncate">
+              {phone.telemetry.turnServer !== "-"
+                ? phone.telemetry.turnServer
+                : phone.iceServers
+                    .map((s) => (Array.isArray(s.urls) ? s.urls[0] : s.urls))
+                    .find((u) => u?.startsWith("turn:")) || "-"}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
         <h2 className="text-sm font-semibold text-slate-900 mb-2">Wi-Fi Resilience Simulator</h2>
         <p className="text-xs text-slate-500 mb-4">
           Test automatic recovery on brief Wi-Fi drops. Restarting ICE keeps the active call alive while re-gathering candidates.

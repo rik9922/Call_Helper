@@ -14,10 +14,13 @@ import {
 import {
   EMPTY_TELEMETRY,
   type CallPhase,
+  type IcePolicyMode,
   type RegistrationStatus,
   type SipCredentials,
   type WebRtcTelemetry,
 } from "./types";
+
+const ICE_POLICY_STORAGE_KEY = "callhelper_ice_policy";
 
 declare global {
   interface Window {
@@ -26,6 +29,7 @@ declare global {
       callPhase: CallPhase;
       callId: string;
       remoteParty: string;
+      iceTransportPolicy: IcePolicyMode;
       telemetry: WebRtcTelemetry;
       wssUrl: string;
     };
@@ -37,6 +41,8 @@ export interface SipPhoneApi {
   registrationError: string | null;
   wssUrl: string;
   iceServers: RTCIceServer[];
+  iceTransportPolicy: IcePolicyMode;
+  setIceTransportPolicy: (mode: IcePolicyMode) => void;
   callPhase: CallPhase;
   callId: string;
   remoteParty: string;
@@ -77,6 +83,24 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
   const [isHeld, setIsHeld] = useState<boolean>(false);
   const [lastEvent, setLastEvent] = useState<string>("Idle");
   const [telemetry, setTelemetry] = useState<WebRtcTelemetry>(EMPTY_TELEMETRY);
+  const [iceTransportPolicy, setIceTransportPolicyState] = useState<IcePolicyMode>("all");
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(ICE_POLICY_STORAGE_KEY);
+      if (saved === "relay" || saved === "all") {
+        setIceTransportPolicyState(saved);
+      }
+    } catch {}
+  }, []);
+
+  const setIceTransportPolicy = useCallback((mode: IcePolicyMode) => {
+    setIceTransportPolicyState(mode);
+    try {
+      window.localStorage.setItem(ICE_POLICY_STORAGE_KEY, mode);
+    } catch {}
+    setLastEvent(`ICE policy set to '${mode}'${mode === "relay" ? " (Forced Coturn TURN Relay)" : " (Direct P2P / Host)"}`);
+  }, []);
 
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const userAgentRef = useRef<UserAgent | null>(null);
@@ -120,8 +144,11 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
     try {
       const report = await pc.getStats();
       let candidatePairType = "-";
+      let localCandidateType = "-";
+      let remoteCandidateType = "-";
       let localCandidate = "-";
       let remoteCandidate = "-";
+      let turnServer = "-";
       let rttMs: number | null = null;
       let jitterMs: number | null = null;
       let codec = "-";
@@ -193,13 +220,32 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
         };
         const lc = sp.localCandidateId ? candidates.get(sp.localCandidateId) : undefined;
         const rc = sp.remoteCandidateId ? candidates.get(sp.remoteCandidateId) : undefined;
-        const localType = lc?.candidateType ?? "?";
+        const lcUrl = (lc as (RTCStats & { url?: string }) | undefined)?.url;
+        const lcRelayProto = (lc as (RTCStats & { relayProtocol?: string }) | undefined)?.relayProtocol;
+        const rawLocalType = lc?.candidateType ?? "?";
+        // Chromium labels TURN-relayed dual-homed Docker sockets (external-ip != relay-ip)
+        // as 'prflx' while attaching `url: turn:...` / `relayProtocol: udp`. Report 'relay' accurately.
+        const isTurnRelayed =
+          rawLocalType === "relay" ||
+          Boolean(lcRelayProto) ||
+          Boolean(lcUrl && /^turns?:/i.test(lcUrl));
+        const localType = isTurnRelayed ? "relay" : rawLocalType;
         const remoteType = rc?.candidateType ?? "?";
+        localCandidateType = localType;
+        remoteCandidateType = remoteType;
         const lAddr = lc?.address ?? lc?.ip ?? "?";
         const rAddr = rc?.address ?? rc?.ip ?? "?";
-        localCandidate = `${localType}:${lAddr}:${lc?.port ?? "?"}`;
+        localCandidate = `${isTurnRelayed && rawLocalType !== "relay" ? `relay(${rawLocalType})` : localType}:${lAddr}:${lc?.port ?? "?"}`;
         remoteCandidate = `${remoteType}:${rAddr}:${rc?.port ?? "?"}`;
         candidatePairType = `${localType} ↔ ${remoteType}`;
+        if (lcUrl) {
+          turnServer = lcUrl;
+        } else if (isTurnRelayed) {
+          const turnEntry = credentials?.ice_servers.find((s) =>
+            (Array.isArray(s.urls) ? s.urls[0] : s.urls)?.startsWith("turn:")
+          );
+          turnServer = turnEntry ? (Array.isArray(turnEntry.urls) ? turnEntry.urls[0] : turnEntry.urls) : "coturn";
+        }
         if (typeof sp.currentRoundTripTime === "number") {
           rttMs = Math.round(sp.currentRoundTripTime * 1000 * 10) / 10;
         }
@@ -226,8 +272,11 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
         connectionState: pc.connectionState,
         iceGatheringState: pc.iceGatheringState,
         candidatePairType,
+        localCandidateType,
+        remoteCandidateType,
         localCandidate,
         remoteCandidate,
+        turnServer,
         codec,
         rttMs,
         jitterMs,
@@ -345,10 +394,11 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
       callPhase,
       callId,
       remoteParty,
+      iceTransportPolicy,
       telemetry,
       wssUrl: credentials?.wss_url ?? "",
     };
-  }, [registrationStatus, callPhase, callId, remoteParty, telemetry, credentials]);
+  }, [registrationStatus, callPhase, callId, remoteParty, iceTransportPolicy, telemetry, credentials]);
 
   useEffect(() => {
     if (!credentials) {
@@ -381,8 +431,9 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
       sessionDescriptionHandlerFactoryOptions: {
         peerConnectionConfiguration: {
           iceServers: credentials.ice_servers,
+          iceTransportPolicy,
         },
-        iceGatheringTimeout: 3000,
+        iceGatheringTimeout: 4000,
       },
     });
 
@@ -504,7 +555,7 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
       userAgentRef.current = null;
       registererRef.current = null;
     };
-  }, [credentials, bindSession, clearCallTimers, triggerIceRestartInternal]);
+  }, [credentials, iceTransportPolicy, bindSession, clearCallTimers, triggerIceRestartInternal]);
 
   const placeCall = useCallback(
     async (target: string, activeCli: string) => {
@@ -649,6 +700,8 @@ export function useSipPhone(credentials: SipCredentials | null): SipPhoneApi {
     registrationError,
     wssUrl: credentials?.wss_url ?? "",
     iceServers: credentials?.ice_servers ?? [],
+    iceTransportPolicy,
+    setIceTransportPolicy,
     callPhase,
     callId,
     remoteParty,

@@ -150,8 +150,12 @@ export interface SipCredentials {
   sip_domain: string;
   sip_uri: string;
   wss_url: string;
+  network_mode?: string;
+  media_ip?: string;
   ice_servers: RTCIceServer[];
 }
+
+export type IcePolicyMode = "all" | "relay";
 
 export type RegistrationStatus = "DISCONNECTED" | "CONNECTING" | "REGISTERED" | "RECONNECTING" | "ERROR";
 
@@ -162,8 +166,11 @@ export interface WebRtcTelemetry {
   connectionState: RTCPeerConnectionState | "none";
   iceGatheringState: RTCIceGatheringState | "none";
   candidatePairType: string;
+  localCandidateType: string;
+  remoteCandidateType: string;
   localCandidate: string;
   remoteCandidate: string;
+  turnServer: string;
   codec: string;
   rttMs: number | null;
   jitterMs: number | null;
@@ -182,8 +189,11 @@ export const EMPTY_TELEMETRY: WebRtcTelemetry = {
   connectionState: "none",
   iceGatheringState: "none",
   candidatePairType: "-",
+  localCandidateType: "-",
+  remoteCandidateType: "-",
   localCandidate: "-",
   remoteCandidate: "-",
+  turnServer: "-",
   codec: "-",
   rttMs: null,
   jitterMs: null,

@@ -1,9 +1,9 @@
-# Call_Helper local STUN/TURN configuration (Coturn 4.19)
+# Call_Helper local STUN/TURN configuration (Coturn 4.19, Phase 8 dual-network)
 listening-port=3478
 tls-listening-port=5349
 listening-ip=0.0.0.0
 relay-ip=172.28.0.50
-external-ip=${HOST_LAN_IP}/172.28.0.50
+external-ip=${EXTERNAL_MEDIA_IP}/172.28.0.50
 
 min-port=49160
 max-port=49200

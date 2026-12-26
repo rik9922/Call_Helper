@@ -305,3 +305,33 @@ Executed via `web-dialer/scripts/test-phase7-guest-link.mjs` between **authentic
 | `control-api` Pytest suite | **`9 passed in 0.47s`** (includes single-use `410`, destination lock, hangup cleanup, TTL expiry, and `429` rate limit) |
 
 *\*Consistent with Section 9.5, the intermittent `21.03%` uplink loss on Mac RX reflects Android's 2.4 GHz Wi-Fi DTIM power-save (`mSuspendOptimizationsEnabled=true`); Android downlink RX measured `0%` loss.*
+
+---
+
+## 11. Phase 8: Strict-NAT Coturn TURN Relay & Dual-Network (LAN / Tailscale) Benchmarks
+
+### 11.1 Dual-Network Profile (`NETWORK_MODE=lan|tailscale`)
+- **Tailscale CLI installed:** `tailscale 1.106.7` (`arm64`, Homebrew bottle — awaiting one-time user login via `tailscaled` + `tailscale up` for unplugged cross-Wi-Fi field testing).
+- **`infra/scripts/setup-tailscale.sh`:** Dynamically detects LAN IP (`en0`) and Tailscale IPv4 (`100.x.x.x`), regenerates `mkcert` SANs (`localhost`, `127.0.0.1`, LAN IP, optional Tailscale IP, `::1`), updates `NETWORK_MODE`, `HOST_LAN_IP`, `HOST_TAILSCALE_IP`, and `EXTERNAL_MEDIA_IP` in gitignored `infra/.env`, and recreates TLS/media containers (`asterisk-core`, `coturn`, `kamailio`, `control-api`) with zero `adb reverse` dependency in `tailscale` mode.
+- **Control API & Coturn:** `control-api` now emits `stun:<media_ip>:3478`, `turn:<media_ip>:3478?transport=udp`, and `turn:<media_ip>:3478?transport=tcp` using ephemeral HMAC-SHA1 REST credentials, allowing USB-attached phones on Wi-Fi (and unplugged phones over Tailscale) to allocate UDP relay sockets cleanly.
+
+### 11.2 Measured Forced TURN Relay Overhead (`iceTransportPolicy = "relay"`)
+
+Executed via `web-dialer/scripts/test-phase8-turn-relay.mjs` with **both** Mac (`1001`) and Real SIM-less Android (`1002`, `22021211RI`, Android `14`) toggled to `relay`-only mode in the **Network Lab** UI:
+
+| Metric | Direct P2P / Host (`all`, Phase 5B.1 `#65`) | Forced Coturn TURN Relay (`relay`, Phase 8) | Measured Relay Delta |
+| --- | --- | --- | --- |
+| Selected candidate pair (Mac) | `host ↔ prflx` (`192.168.139.3`) | **`relay ↔ host`** (`relay(prflx):172.28.0.50:49199` via `turn:192.168.1.38:3478?transport=udp`) | Full relay hop |
+| Selected candidate pair (Android) | `host ↔ prflx` (`192.168.1.42`) | **`relay ↔ host`** (`relay(prflx):172.28.0.50:49170` via `turn:192.168.1.38:3478?transport=udp`) | Full relay hop |
+| Mac RTT / Jitter / Loss | `0 ms` / `11 ms` / `0%` | **`1 ms` / `9 ms` / `0%`** | `+1 ms` RTT |
+| Android RTT / Jitter / Loss | `12 ms` / `3 ms` / `0%` | **`39 ms` / `19 ms` / `0%`** | `+27 ms` RTT, `+16 ms` jitter |
+| Opus RTP packets (Mac tx / rx) | `300 / 296` | **`300 (17,756 B) / 274 (18,471 B)`** | `0%` fatal drops |
+| Opus RTP packets (Android tx / rx) | `297 / 294` | **`275 (18,532 B) / 292 (17,274 B)`** | `0%` fatal drops |
+| Call setup time (`Call Now` → `ICE connected` + RTP) | ~3 s | **`6,549 ms`** | `+~3.5 s` (TURN `ALLOCATE` + `CHANNEL_BIND`) |
+| Coturn server-verified relay usage | N/A | **`32` matching log lines**: `ALLOCATE`, `CREATE_PERMISSION`, `CHANNEL_BIND`; Mac session `rp=322 (28,445 B) / sp=293 (27,906 B)`; Android session `rp=297 (29,705 B) / sp=313 (27,438 B)` | Verified on Coturn |
+
+> **Dual-homed Docker TURN quirk:** When Coturn advertises `external-ip=192.168.1.38/172.28.0.50` while Asterisk sits on the Docker bridge (`172.28.0.30`), Chromium sees the peer-facing relay address `172.28.0.50` and labels the candidate `prflx` while attaching `url: "turn:192.168.1.38:3478?transport=udp"` and `relayProtocol: "udp"`. `useSipPhone.ts` detects these attributes and displays `relay ↔ host` accurately (`relay(prflx):172.28.0.50:<port>`).
+
+### 11.3 Regression & Unplugged Cross-Wi-Fi Field Kit
+- `infra/scripts/cross_wifi_diagnostics.py` monitors Tailscale status/peers, Asterisk `pjsip show contacts`, Coturn allocation/relay events, Control API health, and recent CDR routes.
+- Full regressions passed: **`kamailio -c` → `config file ok`**, **`pytest -q` → `9 passed in 0.47s`**, **`tsc --noEmit` → `TSC_OK`**.
