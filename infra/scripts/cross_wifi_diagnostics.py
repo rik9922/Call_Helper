@@ -102,21 +102,57 @@ def check_api_health(api_url: str) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
-def check_recent_cdrs(api_url: str) -> list[dict[str, Any]]:
+def check_active_rtp_stats() -> list[dict[str, Any]]:
+    rc, out = run_cmd(["docker", "exec", "callhelper-asterisk-core", "asterisk", "-rx", "pjsip show channelstats"])
+    if rc != 0:
+        return []
+    stats: list[dict[str, Any]] = []
+    for line in out.splitlines():
+        s = line.strip()
+        if not s or s.startswith("BridgeId") or s.startswith("===") or s.startswith("Objects") or s.startswith("No objects"):
+            continue
+        stats.append({"raw": s})
+    return stats
+
+
+def check_recent_cdrs(repo_root: Path) -> list[dict[str, Any]]:
+    env_file = repo_root / "infra/.env"
+    pg_user, pg_db = "callhelper", "callhelper"
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            if line.startswith("POSTGRES_USER="):
+                pg_user = line.split("=", 1)[1].strip()
+            elif line.startswith("POSTGRES_DB="):
+                pg_db = line.split("=", 1)[1].strip()
+    sql = (
+        "SELECT COALESCE(json_agg(t), '[]'::json) FROM ("
+        "SELECT id, caller_account, callee_normalized, "
+        "COALESCE(final_route, route_decision) AS route, "
+        "disposition, billsec, estimated_cost_inr::float AS cost "
+        "FROM call_detail_records ORDER BY id DESC LIMIT 5"
+        ") t;"
+    )
+    rc, out = run_cmd(
+        ["docker", "exec", "callhelper-postgres", "psql", "-U", pg_user, "-d", pg_db, "-t", "-A", "-c", sql],
+        timeout=6,
+    )
+    if rc != 0 or not out:
+        return []
     try:
-        with url_request.urlopen(f"{api_url}/api/v1/cdrs?limit=5", timeout=3) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
+        return json.loads(out)
+    except json.JSONDecodeError:
         return []
 
 
 def collect_snapshot(api_url: str) -> dict[str, Any]:
+    repo_root = Path(__file__).resolve().parents[2]
     _, mac_wifi = run_cmd(["ipconfig", "getifaddr", "en0"])
     ts = check_tailscale()
     contacts = check_sip_contacts()
+    rtp_stats = check_active_rtp_stats()
     coturn = check_coturn_allocations()
     health = check_api_health(api_url)
-    cdrs = check_recent_cdrs(api_url)
+    cdrs = check_recent_cdrs(repo_root)
     avail_users = [c for c in contacts if c["status"] == "Avail"]
     return {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -125,15 +161,17 @@ def collect_snapshot(api_url: str) -> dict[str, Any]:
         "api_health": health,
         "sip_contacts": contacts,
         "avail_contacts_count": len(avail_users),
+        "active_rtp_stats": rtp_stats,
         "coturn_last_120s": coturn,
         "recent_cdrs": [
             {
                 "id": c.get("id"),
                 "caller": c.get("caller_account"),
                 "callee": c.get("callee_normalized"),
-                "route": c.get("final_route") or c.get("route_decision"),
+                "route": c.get("route"),
                 "disposition": c.get("disposition"),
                 "billsec": c.get("billsec"),
+                "cost": c.get("cost"),
             }
             for c in cdrs
         ],
@@ -151,12 +189,16 @@ def print_summary(snap: dict[str, Any]) -> None:
     print(f"SIP Contacts:   {snap['avail_contacts_count']}/{len(snap['sip_contacts'])} Avail")
     for c in snap["sip_contacts"]:
         print(f"  - {c['aor']:16s} {c['status']:8s} rtt={c['rtt_ms']} ms")
+    if snap.get("active_rtp_stats"):
+        print("Active RTP Channel Stats:")
+        for row in snap["active_rtp_stats"]:
+            print(f"  {row['raw']}")
     ct = snap["coturn_last_120s"]
     print(f"Coturn (120s):  allocations={ct['allocations']} relay_events={ct['relay_events']}")
     if snap["recent_cdrs"]:
         print("Recent CDRs:")
         for c in snap["recent_cdrs"]:
-            print(f"  #{c['id']} {c['caller']} -> {c['callee']} | {c['route']} | {c['disposition']} | {c['billsec']}s")
+            print(f"  #{c['id']} {c['caller']} -> {c['callee']} | {c['route']} | {c['disposition']} | {c['billsec']}s | ₹{c.get('cost', 0):.4f}")
 
 
 def main() -> int:

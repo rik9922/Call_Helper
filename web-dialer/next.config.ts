@@ -1,8 +1,28 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { NextConfig } from "next";
 
 const controlApiBase = process.env.CONTROL_API_INTERNAL_URL || "http://127.0.0.1:8000";
 
+function loadAllowedDevOrigins(): string[] {
+  const origins = new Set<string>(["localhost", "127.0.0.1"]);
+  const envFile = path.resolve(process.cwd(), "../infra/.env");
+  try {
+    for (const raw of fs.readFileSync(envFile, "utf8").split(/\r?\n/)) {
+      const line = raw.trim();
+      if (line.startsWith("HOST_LAN_IP=") || line.startsWith("HOST_TAILSCALE_IP=") || line.startsWith("EXTERNAL_MEDIA_IP=")) {
+        const val = line.split("=", 2)[1]?.trim();
+        if (val) origins.add(val);
+      }
+    }
+  } catch {
+    // Ignore when infra/.env is absent (e.g. CI)
+  }
+  return Array.from(origins);
+}
+
 const nextConfig: NextConfig = {
+  allowedDevOrigins: loadAllowedDevOrigins(),
   turbopack: {
     rules: {
       "*.css": {

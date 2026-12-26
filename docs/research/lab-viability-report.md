@@ -364,3 +364,46 @@ Built standalone Kotlin + Jetpack Compose APK (`mobile-app/android/`, AGP `9.0.1
 | PostgreSQL CDR Row | **`138 \| 1001 \| 1002 \| ROUTE_FREE_IP \| ANSWERED \| billsec=6 \| 0.0000`** |
 
 > **Key fix during Phase 10 verification:** First locked answer attempt sent `m=audio 9 / c=IN IP4 0.0.0.0` (0 ICE candidates) because the 2 s gather cap expired before Android Wi-Fi emitted its first candidate after waking from Doze. Waiting up to 4.5 s for `firstCandidate` + a 600 ms grace window fixed SDP gathering permanently (`ICE -> connected` in `303 ms`).
+
+---
+
+## 13. Phase 13: Unplugged Cross-Wi-Fi (Tailscale + Hardened Coturn) Benchmarks
+
+*(Note: Phase 10 already occupied Section 12 above, so Phase 13 is appended as Section 13.)*
+
+### 13.1 Isolated Cross-Network Topology (Zero USB / Zero `adb reverse`)
+
+| Endpoint | Physical Network | Tailscale IPv4 | SIM State | Transport / Path |
+| --- | --- | --- | --- | --- |
+| Mac Host (`one-piece`) | `192.168.1.38/24` (Wi-Fi `en0`) | `100.108.98.67` | — | `wss://100.108.98.67:8089/ws`, `turn:100.108.98.67:3478` |
+| POCO F4 5G (`22021211RI`, Android 14) | **`10.212.7.35/24`** (separate Wi-Fi / hotspot) | `100.120.96.74` (`tun0`) | **`ABSENT,ABSENT`** | Wireless ADB (`100.120.96.74:39505`), **`adb reverse --list` empty** |
+| Tailscale Overlay Path | — | WireGuard over DERP | — | Converged from `DERP(dfw)` (`636–905 ms`) → **`DERP(bom)`** (`364 ms`) |
+
+- **Strict TLS over Tailscale:** `mkcert` certificate regenerated with SANs `localhost`, `127.0.0.1`, `192.168.1.38`, `100.108.98.67`, `::1`. Verified `curl --cacert "$(mkcert -CAROOT)/rootCA.pem" https://100.108.98.67:3000/control-health` → `{"status":"ok","service":"control-api"}` and bundled Android APK `callhelper_root_ca.pem` matches `rootCA.pem` byte-for-byte.
+- **Next.js 16 fix:** Added dynamic `allowedDevOrigins` loader in `web-dialer/next.config.ts` reading `HOST_LAN_IP`, `HOST_TAILSCALE_IP`, and `EXTERNAL_MEDIA_IP` from `infra/.env` so Tailscale dev HMR succeeds cleanly.
+
+### 13.2 Experimental Coturn 4.19 `100.64.0.0/10` Precedence Proof (Port `3479`)
+
+Verified via raw RFC 5766 `ALLOCATE` + `CREATE_PERMISSION` inside `callhelper-coturn` with `denied-peer-ip=100.64.0.0-100.127.255.255`, `allowed-peer-ip=172.28.0.30`, and `allowed-peer-ip=100.100.10.20`:
+
+| Test Peer IP | Purpose | Coturn 4.19 Response |
+| --- | --- | --- |
+| `172.28.0.30` | `asterisk-core` (allowed) | **`ALLOW (0x0108)`** |
+| `100.100.10.20` | Exact Tailscale media IP (allowed) | **`ALLOW (0x0108)`** |
+| `100.64.0.99` | Unallowed Tailscale CGNAT peer | **`DENY (0x0118, 403)`** |
+| `172.28.0.10` | PostgreSQL container | **`DENY (0x0118, 403)`** |
+| `169.254.169.254` | Cloud / link-local metadata | **`DENY (0x0118, 403)`** |
+
+Result: **No rule relaxation required.** Coturn 4.19 lets `allowed-peer-ip=${EXTERNAL_MEDIA_IP}` strictly override `denied-peer-ip=100.64.0.0-100.127.255.255` for the single exact Tailscale IP while blocking the rest of `100.64.0.0/10` and all internal/metadata subnets.
+
+### 13.3 Live Unplugged Cross-Wi-Fi Call Benchmarks
+
+| Scenario | ICE Policy | Client Telemetry (`audio/opus`) | Asterisk `pjsip show channelstats` (`1002`) | Postgres CDR |
+| --- | --- | --- | --- | --- |
+| **Call A** (unplugged `1002 → 1001`) | `all` | Mac: `connected`, `pair="host ↔ prflx"`, `jitter=4 ms`, `loss=3.3%`, `tx=349 / rx=264 pkts`; POCO F4: `connected`, `jitter=36 ms`, **`loss=0%`**, `tx=538 / rx=355 pkts` (`12,387 ms` setup) | `rx=572 (0 lost, 0%, jitter=28 ms)`, `tx=573 (0 lost, 0%, jitter=18 ms)` | `#174` (`108s`), `#175` (`57s`), `#176` (`60s`) — `ROUTE_FREE_IP`, `ANSWERED`, `₹0.0000` |
+| **Call B** (unplugged `1002 → 1001`) | **`relay`** (forced Coturn) | Mac: `connected`, **`pair="relay ↔ host"`**, `turn=turn:100.108.98.67:3478?transport=udp`, `rtt=1 ms`, `jitter=8 ms`, `loss=3.16%`, `tx=499 / rx=491 pkts`; POCO F4: `connected`, **`pair="relay ↔ host"`**, **`turn=turn:100.108.98.67:3478?transport=udp`**, `rtt=191 ms`, `jitter=15 ms`, **`loss=0%`**, `tx=580 / rx=449 pkts` (`14,755 ms` setup) | `rx=639 (0 lost, 0%, jitter=13 ms)`, `tx=524 (0 lost, 0%, jitter=21 ms, rtt=132 ms)` | **`#177 \| 1002 \| 1001 \| ROUTE_FREE_IP \| ANSWERED \| 13s \| 0.0000`** |
+
+- **Hardened Coturn live logs (Call B):** **`48` `ALLOCATE`/`CREATE_PERMISSION`/`CHANNEL_BIND`/usage lines**, **`0` `403` errors** against `100.108.98.67`/`172.28.0.30`.
+  - `1001` relay usage: `rp=608, rb=56264, sp=593, sb=53069` (peer: `rp=589, rb=48001, sp=603, sb=53371`)
+  - `1002` relay usage: `rp=679, rb=54954, sp=547, sb=45873` (peer: `rp=543, rb=43418, sp=672, sb=54044`)
+- **Mid-call `Restart ICE` note:** Triggered on Call A over DERP, which coincided with a transient Wireless ADB drop (`adb: device offline`) closing the CDP session while the audio call remained bridged (`#176` completed cleanly at `60s` `ANSWERED`, `₹0.0000`). A dedicated non-ADB drop/recovery measurement remains optional for a future field run over direct WireGuard UDP.
