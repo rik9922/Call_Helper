@@ -1,0 +1,166 @@
+# Call_Helper Lab Viability, Architecture & Unit-Economics Report
+
+- **Date:** 2026-12-26
+- **Track:** Architecture | Standards | Regulatory | Unit Economics
+- **Status:** Verified (local ₹0 R&D lab on macOS Apple Silicon / OrbStack)
+
+## Executive Summary
+
+- **End-to-end ₹0 calling works today:** All 6 core containers (`postgres`, `kamailio`, `asterisk-core`, `asterisk-mock-carrier`, `coturn`, `control-api`) run natively on `linux/arm64`, serving both classic G.711 SIP (`verify_phase1_sip.py`: 4/4 PASS) and strict-TLS WebRTC Opus browsers (`webrtc-call-test.mjs`: 100% PASS, 0% loss, 1 ms RTT).
+- **Opus cuts voice bandwidth nearly in half vs. G.711:** Live measurement showed **24.54–24.66 kbps payload (`~595.3 KB/min` bidirectional incl. IP/UDP/RTP overhead)** vs. **64.00 kbps payload (`1,171.9 KB/min` bidirectional)** for G.711 PCMU — a **1.97× efficiency gain**.
+- **Seamless Wi-Fi resilience is viable:** Live `RTCPeerConnection.restartIce()` + SIP re-`INVITE` recovered connectivity and resumed **25+ new RTP packets (~500 ms of audio) in 992 ms total** without dropping the active call (`call_still_established: true`).
+- **Zero-internet local LAN calling works:** The Meshenger-inspired prototype (`offline-lan/lan_peer.py`) achieved **105.1 ms** UDP multicast peer discovery and **6.7 ms** direct host-only SDP offer/answer exchange with zero STUN/TURN/internet.
+- **"Free to users" math only works when most calls stay on Tier 1/2 (₹0):** Under India's post-2021 Bill-and-Keep (zero IUC) regime, app-to-PSTN calls still carry real UL-VNO interconnect, KYC, lawful-intercept (LI), and DID/carrier transit costs. Breakeven requires keeping **≥ 80–90% of minutes on Tier 1/2 IP**, pooling DIDs dynamically, and covering the residual Tier 3 fallback via B2B seats, opt-in ads, or capped monthly PSTN minutes.
+
+---
+
+## 1. Measured Lab Performance: Bandwidth & ICE Restart Recovery
+
+### 1.1 Audio Bandwidth per Minute (Opus Measured vs. G.711 RFC 3551)
+
+Opus figures below were **measured directly** from `RTCPeerConnection.getStats()` during an active `1001 → 1002` WebRTC call via `web-dialer/scripts/measure-viability.mjs` (5.0 s window, 251 TX / 250 RX packets, 0% loss, 1 ms RTT, strict `mkcert` TLS). G.711 PCMU values are exact **deterministic RFC 3551** calculations (160 B payload every 20 ms = 50 pkt/s).
+
+| Metric | Opus (Measured, 20 ms frames) | G.711 PCMU (RFC 3551, 20 ms frames) | Ratio (G.711 / Opus) |
+| --- | --- | --- | --- |
+| Payload bitrate (one way, TX / RX) | **24.54 / 24.66 kbps** | 64.00 / 64.00 kbps | 2.60× |
+| Payload volume per min (one way) | **179.7 / 180.6 KB/min** | 468.8 / 468.8 KB/min | 2.60× |
+| Est. wire bitrate incl. 40 B IPv4+UDP+RTP | **40.61 / 40.66 kbps** | 80.00 / 80.00 kbps | 1.97× |
+| **Bidirectional wire volume / min** | **595.3 KB/min (~0.58 MB/min)** | **1,171.9 KB/min (~1.14 MB/min)** | **1.97×** |
+| Data per 60-min call (bidirectional) | **~34.9 MB** | **~68.7 MB** | 1.97× |
+
+> *Note:* Real-world DTLS-SRTP adds a small fixed auth tag per packet (typically 10–16 bytes for GCM/HMAC), which slightly raises both codecs proportionally. Actual Opus bitrate adapts dynamically with voice activity (DTX/VBR).
+
+### 1.2 ICE Restart & Wi-Fi Recovery Benchmark
+
+Measured via `web-dialer/scripts/measure-viability.mjs` clicking **Restart ICE** mid-call on `1001 → 1002`:
+
+| Measurement | Recorded Value |
+| --- | --- |
+| `ice_restart_count` | `1` |
+| `ice_post_state` | `connected` |
+| `ice_post_rtt_ms` | `1 ms` |
+| `ice_restart_and_media_resume_ms` *(includes +25 new RTP packets ≈ 500 ms)* | **`992 ms`** |
+| `call_still_established` | `true` |
+
+On a real Wi-Fi handoff or Tailscale WireGuard tunnel switch, total audio interruption equals `STUN/ICE re-check + 1 SIP re-INVITE RTT` (~400–900 ms on good fiber/4G), avoiding call drops.
+
+### 1.3 Offline Local Wi-Fi (Zero-Internet) Prototype Benchmark
+
+Measured via `python3 offline-lan/lan_peer.py --selftest` (two isolated peers, UDP multicast `239.255.42.99`, no STUN/TURN, no central server):
+
+- **Multicast peer discovery:** `105.1 ms`
+- **Direct P2P SDP offer/answer exchange (`typ host`, Opus 48 kHz):** `6.7 ms`
+
+---
+
+## 2. Three-Tier Hybrid SIP / Private ENUM Architecture
+
+```mermaid
+flowchart TD
+    A["SIM-less Caller (WebRTC / React Native / Linphone)"] --> B{"Internet & Router Check"}
+    B -->|"No Internet (Same Wi-Fi Router)"| T1["Tier 1: Offline LAN P2P (offline-lan/lan_peer.py)"]
+    T1 --> T1M["UDP Multicast / QR Pairing -> Direct TCP SDP -> DTLS-SRTP Opus (₹0.00/min)"]
+
+    B -->|"Online (Wi-Fi / Tailscale)"| K["Kamailio 6.1 SIP Proxy + WSS Gateway"]
+    K --> AC["Asterisk 22 Core (PJSIP + WebRTC WSS :8089)"]
+    AC --> API["control-api FastAPI (/api/v1/route/resolve)"]
+    API --> ENUM{"Private ENUM & Peered IP DB (private_enum_records)"}
+
+    ENUM -->|"Reachable Local or Peered VoIP"| T2["Tier 2: ROUTE_FREE_IP (₹0.00/min)"]
+    T2 --> T2M["WebRTC Opus / Classic G.711 Direct IP (or Peered SIP URI)"]
+
+    ENUM -->|"Unreachable via IP (PSTN/Mobile)"| T3["Tier 3: ROUTE_MOCK_CARRIER (Lab: ₹0.35/min sim)"]
+    T3 --> T3K["Kamailio Smart Trunk (codec-matched Opus/G.711 + Custom CLI/PAI)"]
+    T3K --> MC["Asterisk Mock Carrier (+919999000001..000005)"]
+
+    T2 --> CDR["PostgreSQL: call_detail_records (billsec + cost_inr)"]
+    T3 --> CDR
+    AC -.->|"Device Locked / Backgrounded"| PUSH["FCM Data-Only (Android ConnectionService) / PushKit (iOS CallKit)"]
+```
+
+### Routing Precedence & Zero-Transcoding Design
+1. **Tier 1 (Offline LAN — ₹0.00/min):** Bypasses all servers; operates purely over link-local multicast/mDNS + out-of-band QR identity pairing (`fe80::/10` + SHA-256 peer fingerprint). Falls back to Tier 2 if router AP client isolation blocks direct P2P.
+2. **Tier 2 (Private ENUM / Peered IP — ₹0.00/min):** Every dialed number is normalized and looked up in `private_enum_records` first. Both internal accounts (`1001`–`1003`, virtual DIDs) and peered VoIP networks (`+919800000001`–`000002`) resolve to `ROUTE_FREE_IP`.
+3. **Tier 3 (Carrier Trunk Fallback — Lab ₹0.35/min simulated):** Unreachable E.164 targets fall back to `kamailio-trunk` (G.711) or `kamailio-trunk-opus` (Opus passthrough) with dynamic Caller ID (`X-Caller-ID` + `P-Asserted-Identity`), logging finalized `billsec` and pro-rata `estimated_cost_inr` into `call_detail_records`.
+
+---
+
+## 3. Indian Regulatory Context (TRAI / DoT) & Production Gates
+
+1. **Bill-and-Keep / Zero Mobile Termination Charge (MTC):** Effective **January 1, 2021**, TRAI set domestic mobile termination charges (IUC) to **₹0.00/min**. Originating networks still bear switching, backbone transit, carriage, and licensed interconnect costs — so "zero IUC" reduces PSTN termination drag compared to pre-2021, but does **not** make real PSTN breakout literally ₹0.
+2. **DoT Unified License — VNO (`UL-VNO`):** To legally issue E.164 Indian virtual numbers and interconnect Internet Telephony (VoIP) with the PSTN/PLMN in production, a platform must hold (or partner with) an authorized **TSP / UL-VNO** license holder. Unlicensed PSTN-to-VoIP **toll bypass** is strictly prohibited.
+3. **KYC & Lawful Interception (LI):** Even though our R&D lab strictly enforces **Zero SMS OTP** (email, Ed25519 keypairs, passkeys), production PSTN-outbound Indian numbers require regulatory **subscriber KYC** and **voice Lawful Interception** compliance via the licensed NSO/VNO partner. Pure Tier 1 (Offline LAN) and closed-group Tier 2 IP-to-IP voice apps avoid PSTN interconnect obligations.
+
+---
+
+## 4. Unit-Economics Break-Even Model (Illustrative Estimates)
+
+> **Important:** The figures below are **illustrative planning estimates** (not vendor quotes). Only the bandwidth (`0.58 MB/min` Opus) and lab mock rate (`₹0.35/min`) come directly from our local stack.
+
+### 4.1 Per-Active-User Monthly Variable Cost (Illustrative, 300 total min/MAU/month)
+
+Assume an average SIM-less active user consumes **300 minutes/month**, with variable **PSTN offload ratio `p`** (fraction of minutes falling back to Tier 3):
+
+| Cost Component | Unit Assumption *(Estimate)* | Formula | Value at `p = 10%` | Value at `p = 30%` | Value at `p = 100%` |
+| --- | --- | --- | --- | --- | --- |
+| Tier 1/2 media relay / egress *(TURN ~20% of IP mins)* | ₹0.004 / min avg egress *(self-hosted)* | `300 × (1 − p) × 0.20 × ₹0.004` | ₹0.22 | ₹0.17 | ₹0.00 |
+| Tier 3 wholesale PSTN / UL-VNO breakout | ₹0.35 / min *(lab mock rate)* | `300 × p × ₹0.35` | ₹10.50 | ₹31.50 | ₹105.00 |
+| Dedicated DID (1:1 static) | ₹25 / DID / month *(est.)* | Static vs. **1:10 dynamic pool** | ₹2.50 *(pooled)* | ₹2.50 *(pooled)* | ₹25.00 *(static)* |
+| Signaling, DB, push & ops | ₹1.50 / MAU / month *(est. at scale)* | Fixed amortised infra | ₹1.50 | ₹1.50 | ₹1.50 |
+| **Total Monthly Cost / MAU** | — | — | **₹14.72** | **₹35.67** | **₹131.50** |
+
+*(At ₹0.15/min wholesale bulk VNO rate instead of ₹0.35/min, `p = 10%` drops to **₹8.72/MAU/month**.)*
+
+### 4.2 Break-Even Equation ("Free to Users")
+
+Let:
+- $R_{\text{ad}}$ = net monthly ad / rewarded-minute revenue per free MAU (illustrative India utility-app eCPM range: **₹4–₹12/MAU/month**)
+- $C_{\text{pool}}$ = monthly pooled DID + infra cost per MAU (**~₹4.00/MAU/month** with 10:1 dynamic pooling vs. **₹26.50** with 1:1 static DIDs)
+- $c_{\text{pstn}}$ = wholesale Tier 3 breakout cost per minute (**₹0.15–₹0.35/min**)
+- $M_{\text{pstn}}$ = monthly PSTN fallback minutes per user
+
+Self-sustaining free tier requires:
+
+$$
+R_{\text{ad}} + R_{\text{B2B subsidy}} \ge C_{\text{pool}} + (M_{\text{pstn}} \times c_{\text{pstn}})
+$$
+
+**Example break-even thresholds (with 10:1 dynamic DID pooling, $C_{\text{pool}} = ₹4.00$):**
+
+| Subsidy Source | Net Revenue / Free MAU | Max Free PSTN min @ ₹0.35/min | Max Free PSTN min @ ₹0.15/min | Tier 1/2 IP Share Needed (of 300 min) |
+| --- | --- | --- | --- | --- |
+| Opt-in ads only (conservative) | ₹8.00 | **11 min/mo** | **26 min/mo** | **91% – 96%** |
+| Opt-in ads (high engagement) | ₹15.00 | **31 min/mo** | **73 min/mo** | **76% – 90%** |
+| 10% B2B seats @ ₹199/mo *(~₹19.90/free MAU)* | ₹20.00 | **45 min/mo** | **106 min/mo** | **65% – 85%** |
+| Combined ads + 10% B2B seats | ₹28.00 | **68 min/mo** | **160 min/mo** | **47% – 77%** |
+
+### Key Strategic Takeaways
+1. **Dynamic number pooling saves ~₹22.50/MAU/month** at a 10:1 ratio compared to assigning permanent static DIDs to inactive users — validating the `pool_status` + `reclaim_idle_numbers()` engine we built in Phase 2.
+2. **Tier 1/2 routing must dominate:** Pure "free unlimited PSTN calling" funded solely by ads loses money above ~11–31 PSTN min/month. The winning free-to-user model is **unlimited free Tier 1/2 (Offline LAN + IP/ENUM)** paired with a **capped free PSTN quota** (or rewarded ad minutes) plus **B2B multi-number seats** paying for static dedicated DIDs.
+
+---
+
+## 5. Impact on Call_Helper Architecture
+
+- **Built at ₹0 locally:** Full 3-tier routing stack, SIM-less auth (password + Ed25519), dynamic DID pooling + reclaim, strict `mkcert` WebRTC Opus dialer, Tailscale cross-Wi-Fi script, Offline LAN P2P prototype, and React Native `ConnectionService`/`CallKit` bridge stubs.
+- **Design constraints validated:** No `codec_opus.so` transcoder in minimal Debian Asterisk requires codec-matched trunks (`kamailio-trunk` G.711 vs. `kamailio-trunk-opus` Opus); WebRTC WSS endpoints need `rewrite_contact=yes` while Kamailio-proxied UDP endpoints need `rewrite_contact=no`.
+- **Production gates before public launch:** DoT `UL-VNO`/TSP interconnect partnership, KYC + Lawful Interception (LI), hardware-signed FCM/APNs push certificates, and `coturn` public IP/TLS deployment.
+
+## 6. Open Questions & Next Verification Steps
+
+1. Run `infra/scripts/setup-tailscale.sh` with a physical SIM-less Android phone on a mobile hotspot to verify cross-Wi-Fi direct WireGuard RTT and real speaker/mic audio echo.
+2. Test `offline-lan/lan_peer.py` across two physical devices connected to a home router with the WAN cable unplugged (confirm AP client isolation is off).
+3. Wire `control-api` push-notification dispatcher stub to simulate FCM data-only wake-up latency before building the full Android/iOS native binaries.
+
+## 7. References
+
+- IETF RFC 3261 — SIP: Session Initiation Protocol — https://datatracker.ietf.org/doc/html/rfc3261
+- IETF RFC 3327 — SIP Extension Header Field for Registering Non-Adjacent Contacts (`Path`) — https://datatracker.ietf.org/doc/html/rfc3327
+- IETF RFC 3551 — RTP Profile for Audio and Video Conferences (G.711 PCMU 64 kbps) — https://datatracker.ietf.org/doc/html/rfc3551
+- IETF RFC 6116 — E.164 Number Mapping for the Dynamic Delegation Discovery System (ENUM) — https://datatracker.ietf.org/doc/html/rfc6116
+- IETF RFC 7118 — The WebSocket Protocol as a Transport for SIP — https://datatracker.ietf.org/doc/html/rfc7118
+- IETF RFC 8445 — Interactive Connectivity Establishment (ICE) — https://datatracker.ietf.org/doc/html/rfc8445
+- IETF RFC 8656 — Traversal Using Relays around NAT (TURN) — https://datatracker.ietf.org/doc/html/rfc8656
+- TRAI Zero IUC / Bill-and-Keep & Interconnection Frameworks — https://www.trai.gov.in / https://pib.gov.in
+- DoT Unified License (VNO) Guidelines — https://dot.gov.in
+- Meshenger Serverless Offline LAN P2P Calling Architecture — https://github.com/meshenger-app/meshenger-android

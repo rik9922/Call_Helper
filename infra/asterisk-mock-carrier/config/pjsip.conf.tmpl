@@ -1,0 +1,36 @@
+; Call_Helper asterisk-mock-carrier PJSIP template
+; Simulates an external Indian mobile carrier trunk holding +919999000001..+919999000005.
+
+[global]
+type=global
+user_agent=CallHelper-MockCarrier-IN/22
+
+[transport-udp]
+type=transport
+protocol=udp
+bind=0.0.0.0:5060
+
+[kamailio-trunk]
+type=aor
+contact=sip:172.28.0.20:5060
+qualify_frequency=30
+
+[kamailio-trunk]
+type=identify
+endpoint=kamailio-trunk
+match=172.28.0.20
+match=172.28.0.30
+
+[kamailio-trunk]
+type=endpoint
+context=from-carrier-trunk
+transport=transport-udp
+disallow=all
+allow=opus,ulaw,alaw
+aors=kamailio-trunk
+direct_media=no
+rtp_symmetric=yes
+force_rport=yes
+trust_id_inbound=yes
+trust_id_outbound=yes
+send_pai=yes

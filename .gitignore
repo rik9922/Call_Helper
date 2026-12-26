@@ -1,0 +1,52 @@
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+*.properties
+!*.properties.example
+
+# Local TLS certificates and private keys
+infra/certs/*.pem
+infra/certs/*.key
+infra/certs/*.crt
+infra/certs/*.p12
+
+# Packet captures & debug artifacts
+*.pcap
+*.pcapng
+*.cap
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Next.js / React Native
+node_modules/
+.next/
+out/
+dist/
+build/
+coverage/
+*.log
+npm-debug.log*
+
+# Mobile build artifacts
+*.ipa
+*.apk
+*.aab
+android/.gradle/
+ios/Pods/
+ios/build/
+
+# Docker local state & volumes
+infra/data/
+*.db
+*.sqlite3

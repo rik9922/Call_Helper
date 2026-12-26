@@ -1,0 +1,23 @@
+# Call_Helper local STUN/TURN configuration (Coturn 4.19)
+listening-port=3478
+tls-listening-port=5349
+listening-ip=0.0.0.0
+relay-ip=172.28.0.50
+external-ip=${HOST_LAN_IP}/172.28.0.50
+
+min-port=49160
+max-port=49200
+
+fingerprint
+use-auth-secret
+static-auth-secret=${TURN_AUTH_SECRET}
+realm=${TURN_REALM}
+
+cert=/etc/coturn/certs/localhost+lan.pem
+pkey=/etc/coturn/certs/localhost+lan-key.pem
+
+allow-loopback-peers
+no-multicast-peers
+no-cli
+log-file=stdout
+verbose

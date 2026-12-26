@@ -1,0 +1,693 @@
+"""Call_Helper Phase 2 — SIM-less Control Plane & Private ENUM Smart Router API."""
+
+from __future__ import annotations
+
+import base64
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import secrets
+import time
+from typing import Any, Literal
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi.middleware.cors import CORSMiddleware
+from psycopg import Connection, errors as pg_errors
+from pydantic import BaseModel, Field
+
+from app.config import get_settings
+from app.db import close_pool, get_conn, init_pool
+from app.numbering import (
+    normalize_number,
+    reclaim_idle_numbers,
+    sync_enum_for_local_number,
+)
+from app.router_logic import complete_cdr, resolve_route
+from app.security import (
+    create_access_token,
+    get_current_subscriber,
+    hash_password,
+    normalize_ed25519_public_key,
+    verify_ed25519_signature,
+    verify_password,
+)
+
+
+def _seed_lab_passwords() -> None:
+    """Seed password_hash for pre-seeded accounts (1001-1003) from env vars if unset."""
+    settings = get_settings()
+    if not settings.sip_seed_passwords:
+        return
+    pool = init_pool()
+    with pool.connection() as conn:
+        with conn.transaction():
+            for acct, secret in settings.sip_seed_passwords.items():
+                row = conn.execute(
+                    "SELECT id, password_hash FROM subscribers WHERE account_code = %s",
+                    (acct,),
+                ).fetchone()
+                if row and not row["password_hash"]:
+                    conn.execute(
+                        "UPDATE subscribers SET password_hash = %s WHERE id = %s",
+                        (hash_password(secret), row["id"]),
+                    )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_pool()
+    _seed_lab_passwords()
+    yield
+    close_pool()
+
+
+app = FastAPI(
+    title="Call_Helper Control API",
+    version="0.2.0",
+    description="SIM-less auth (zero SMS OTP), multi-number pooling, Private ENUM smart routing, and CDR cost tracking.",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_settings().cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# -------------------- Pydantic Models --------------------
+
+
+class RegisterRequest(BaseModel):
+    account_code: str = Field(..., min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
+    display_name: str = Field(..., min_length=1, max_length=80)
+    email: str | None = Field(default=None, max_length=160)
+    password: str | None = Field(default=None, min_length=8, max_length=128)
+    ed25519_public_key: str | None = Field(default=None, description="Base64 raw 32-byte Ed25519 public key")
+
+
+class LoginRequest(BaseModel):
+    identifier: str = Field(..., description="Email, account_code, or sip_username")
+    password: str = Field(..., min_length=1)
+
+
+class Ed25519ChallengeRequest(BaseModel):
+    identifier: str = Field(..., description="Email, account_code, or sip_username")
+
+
+class Ed25519VerifyRequest(BaseModel):
+    identifier: str
+    nonce: str
+    signature: str = Field(..., description="Base64 Ed25519 signature over UTF-8 nonce string")
+
+
+class ClaimNumberRequest(BaseModel):
+    number: str | None = Field(default=None, description="Specific pool number or new virtual number/SIP alias; omit to auto-assign next available pool number")
+    number_type: Literal["virtual_did", "internal_ip"] = "virtual_did"
+    label: str = Field(default="Virtual Line", min_length=1, max_length=64)
+    set_active_cli: bool = False
+
+
+class ReclaimRequest(BaseModel):
+    idle_minutes: int | None = Field(default=None, ge=0, le=525600)
+
+
+class EnumUpsertRequest(BaseModel):
+    number: str
+    sip_uri: str = Field(..., pattern=r"^sip:.+")
+    owner_type: Literal["local", "peered_voip"] = "peered_voip"
+    priority: int = Field(default=10, ge=1, le=1000)
+    is_reachable: bool = True
+    description: str = ""
+
+
+class RouteResolveRequest(BaseModel):
+    target: str
+    caller: str | None = None
+    override_cli: str | None = None
+    call_id: str | None = None
+    log_cdr: bool = True
+
+
+class CdrCompleteRequest(BaseModel):
+    call_id: str
+    disposition: Literal["ANSWERED", "NO_ANSWER", "BUSY", "FAILED"]
+    duration_sec: int = Field(default=0, ge=0)
+    billsec: int = Field(default=0, ge=0)
+
+
+# -------------------- Health --------------------
+
+
+@app.get("/health")
+def health(conn: Connection = Depends(get_conn)) -> dict[str, str]:
+    conn.execute("SELECT 1").fetchone()
+    return {"status": "ok", "service": "control-api"}
+
+
+# -------------------- Helper --------------------
+
+
+def _serialize_subscriber(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "account_code": row["account_code"],
+        "display_name": row["display_name"],
+        "email": row["email"],
+        "sip_username": row["sip_username"],
+        "sip_realm": row["sip_realm"],
+        "auth_method": row["auth_method"],
+        "has_ed25519_key": bool(row.get("ed25519_public_key")),
+        "is_active": row["is_active"],
+    }
+
+
+def _find_subscriber_by_identifier(conn: Connection, identifier: str) -> dict[str, Any] | None:
+    return conn.execute(
+        """
+        SELECT id, account_code, display_name, email, sip_username, sip_realm,
+               auth_method, password_hash, ed25519_public_key, is_active, created_at
+        FROM subscribers
+        WHERE (account_code = %s OR sip_username = %s OR LOWER(email) = LOWER(%s))
+          AND is_active = TRUE
+        LIMIT 1
+        """,
+        (identifier, identifier, identifier),
+    ).fetchone()
+
+
+# -------------------- SIM-less Auth Endpoints --------------------
+
+
+@app.post("/api/v1/auth/register", status_code=status.HTTP_201_CREATED)
+def register(payload: RegisterRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    if not payload.password and not payload.ed25519_public_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either password or ed25519_public_key (zero SMS OTP).",
+        )
+
+    settings = get_settings()
+    pw_hash = hash_password(payload.password) if payload.password else None
+    pub_key = normalize_ed25519_public_key(payload.ed25519_public_key) if payload.ed25519_public_key else None
+    auth_method = "ed25519" if (pub_key and not pw_hash) else "password"
+
+    try:
+        with conn.transaction():
+            sub = conn.execute(
+                """
+                INSERT INTO subscribers (
+                    account_code, display_name, email, sip_username, sip_realm,
+                    auth_method, password_hash, ed25519_public_key
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, account_code, display_name, email, sip_username, sip_realm,
+                          auth_method, ed25519_public_key, is_active
+                """,
+                (
+                    payload.account_code,
+                    payload.display_name,
+                    payload.email,
+                    payload.account_code,
+                    settings.sip_domain,
+                    auth_method,
+                    pw_hash,
+                    pub_key,
+                ),
+            ).fetchone()
+            # Automatically register internal SIP alias in Private ENUM (₹0.00/min)
+            sync_enum_for_local_number(
+                conn,
+                normalize_number(payload.account_code),
+                sub["sip_username"],
+                settings.sip_domain,
+                "Internal Account",
+            )
+    except pg_errors.UniqueViolation as exc:
+        raise HTTPException(status_code=409, detail="account_code, email, or ed25519_public_key already exists") from exc
+
+    token = create_access_token(sub)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "subscriber": _serialize_subscriber(sub),
+    }
+
+
+@app.post("/api/v1/auth/login")
+def login(payload: LoginRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    sub = _find_subscriber_by_identifier(conn, payload.identifier)
+    if sub is None or not verify_password(payload.password, sub["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    token = create_access_token(sub)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "subscriber": _serialize_subscriber(sub),
+    }
+
+
+@app.post("/api/v1/auth/ed25519/challenge")
+def ed25519_challenge(payload: Ed25519ChallengeRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    sub = _find_subscriber_by_identifier(conn, payload.identifier)
+    if sub is None or not sub["ed25519_public_key"]:
+        raise HTTPException(status_code=404, detail="No Ed25519-enabled subscriber found")
+
+    settings = get_settings()
+    nonce = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=settings.challenge_ttl_seconds)
+    conn.execute(
+        """
+        INSERT INTO auth_challenges (subscriber_id, nonce, expires_at)
+        VALUES (%s, %s, %s)
+        """,
+        (sub["id"], nonce, expires_at),
+    )
+    return {"nonce": nonce, "expires_at": expires_at.isoformat()}
+
+
+@app.post("/api/v1/auth/ed25519/verify")
+def ed25519_verify(payload: Ed25519VerifyRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    sub = _find_subscriber_by_identifier(conn, payload.identifier)
+    if sub is None or not sub["ed25519_public_key"]:
+        raise HTTPException(status_code=401, detail="Invalid subscriber or missing Ed25519 key")
+
+    with conn.transaction():
+        chal = conn.execute(
+            """
+            SELECT id, nonce, expires_at, used_at
+            FROM auth_challenges
+            WHERE subscriber_id = %s AND nonce = %s
+            FOR UPDATE
+            """,
+            (sub["id"], payload.nonce),
+        ).fetchone()
+        if chal is None or chal["used_at"] is not None:
+            raise HTTPException(status_code=401, detail="Challenge nonce not found or already used")
+        if chal["expires_at"] < datetime.now(timezone.utc):
+            raise HTTPException(status_code=401, detail="Challenge nonce expired")
+        if not verify_ed25519_signature(sub["ed25519_public_key"], payload.nonce, payload.signature):
+            raise HTTPException(status_code=401, detail="Invalid Ed25519 signature")
+
+        conn.execute("UPDATE auth_challenges SET used_at = NOW() WHERE id = %s", (chal["id"],))
+
+    token = create_access_token(sub)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "subscriber": _serialize_subscriber(sub),
+    }
+
+
+@app.get("/api/v1/auth/me")
+def me(sub: dict[str, Any] = Depends(get_current_subscriber)) -> dict[str, Any]:
+    return _serialize_subscriber(sub)
+
+
+@app.get("/api/v1/auth/sip-credentials")
+def get_sip_credentials(
+    host: str | None = Query(default=None, description="Browser host for constructing wss:// URL"),
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+) -> dict[str, Any]:
+    """Return WebRTC SIP WSS config and ephemeral TURN REST credentials (never hardcoded in UI)."""
+    settings = get_settings()
+    acct = sub["account_code"]
+    sip_password = settings.sip_seed_passwords.get(acct)
+    if not sip_password:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No local WebRTC SIP endpoint provisioned yet for account '{acct}'. Use lab accounts 1001, 1002, or 1003.",
+        )
+
+    ws_host = (host or "localhost").split(":")[0].strip() or "localhost"
+    # Ephemeral Coturn REST API credentials (RFC draft-uberti-behave-turn-rest-00)
+    turn_username = f"{int(time.time()) + 3600}:{acct}"
+    turn_credential = ""
+    if settings.turn_auth_secret:
+        digest = hmac.new(
+            settings.turn_auth_secret.encode("utf-8"),
+            turn_username.encode("utf-8"),
+            hashlib.sha1,
+        ).digest()
+        turn_credential = base64.b64encode(digest).decode("ascii")
+
+    return {
+        "sip_username": sub["sip_username"],
+        "sip_password": sip_password,
+        "sip_domain": settings.sip_domain,
+        "sip_uri": f"sip:{sub['sip_username']}@{settings.sip_domain}",
+        "wss_url": f"wss://{ws_host}:{settings.asterisk_wss_port}/ws",
+        "ice_servers": [
+            {"urls": f"stun:{ws_host}:3478"},
+            *(
+                [
+                    {
+                        "urls": f"turn:{ws_host}:3478?transport=udp",
+                        "username": turn_username,
+                        "credential": turn_credential,
+                    }
+                ]
+                if turn_credential
+                else []
+            ),
+        ],
+    }
+
+
+# -------------------- Multi-Number Management & Pool --------------------
+
+
+@app.get("/api/v1/numbers")
+def list_my_numbers(
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    rows = conn.execute(
+        """
+        SELECT id, number_e164, number_type, label, is_default_cli,
+               pool_status, is_active, claimed_at, last_used_at, created_at
+        FROM virtual_numbers
+        WHERE subscriber_id = %s
+        ORDER BY is_default_cli DESC, created_at ASC
+        """,
+        (sub["id"],),
+    ).fetchall()
+    active_cli = next((r["number_e164"] for r in rows if r["is_default_cli"]), sub["account_code"])
+    return {
+        "account_code": sub["account_code"],
+        "active_cli": active_cli,
+        "numbers": [{**r, "id": str(r["id"])} for r in rows],
+    }
+
+
+@app.post("/api/v1/numbers/claim", status_code=status.HTTP_201_CREATED)
+def claim_number(
+    payload: ClaimNumberRequest,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    settings = get_settings()
+    with conn.transaction():
+        # Check whether subscriber already has a default CLI
+        has_default = conn.execute(
+            """
+            SELECT 1 FROM virtual_numbers
+            WHERE subscriber_id = %s AND is_default_cli = TRUE
+            """,
+            (sub["id"],),
+        ).fetchone()
+        make_default = payload.set_active_cli or (has_default is None)
+
+        if make_default:
+            conn.execute(
+                "UPDATE virtual_numbers SET is_default_cli = FALSE WHERE subscriber_id = %s AND is_default_cli = TRUE",
+                (sub["id"],),
+            )
+
+        if payload.number is None:
+            # Auto-claim next available virtual DID from pool
+            avail = conn.execute(
+                """
+                SELECT id FROM virtual_numbers
+                WHERE subscriber_id IS NULL AND pool_status = 'available' AND number_type = 'virtual_did'
+                ORDER BY number_e164 ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+                """
+            ).fetchone()
+            if avail is None:
+                raise HTTPException(status_code=409, detail="No available numbers left in pool")
+            row = conn.execute(
+                """
+                UPDATE virtual_numbers
+                SET subscriber_id = %s,
+                    label = %s,
+                    is_default_cli = %s,
+                    pool_status = 'active',
+                    is_active = TRUE,
+                    claimed_at = NOW(),
+                    last_used_at = NOW()
+                WHERE id = %s
+                RETURNING id, number_e164, number_type, label, is_default_cli, pool_status, claimed_at, last_used_at
+                """,
+                (sub["id"], payload.label, make_default, avail["id"]),
+            ).fetchone()
+        else:
+            norm = normalize_number(payload.number)
+            existing = conn.execute(
+                "SELECT id, subscriber_id, pool_status FROM virtual_numbers WHERE number_e164 = %s FOR UPDATE",
+                (norm,),
+            ).fetchone()
+            if existing is None:
+                row = conn.execute(
+                    """
+                    INSERT INTO virtual_numbers (
+                        subscriber_id, number_e164, number_type, label,
+                        is_default_cli, pool_status, is_active, claimed_at, last_used_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, 'active', TRUE, NOW(), NOW())
+                    RETURNING id, number_e164, number_type, label, is_default_cli, pool_status, claimed_at, last_used_at
+                    """,
+                    (sub["id"], norm, payload.number_type, payload.label, make_default),
+                ).fetchone()
+            elif existing["subscriber_id"] is None and existing["pool_status"] in ("available", "reclaimed"):
+                row = conn.execute(
+                    """
+                    UPDATE virtual_numbers
+                    SET subscriber_id = %s,
+                        label = %s,
+                        is_default_cli = %s,
+                        pool_status = 'active',
+                        is_active = TRUE,
+                        claimed_at = NOW(),
+                        last_used_at = NOW()
+                    WHERE id = %s
+                    RETURNING id, number_e164, number_type, label, is_default_cli, pool_status, claimed_at, last_used_at
+                    """,
+                    (sub["id"], payload.label, make_default, existing["id"]),
+                ).fetchone()
+            else:
+                raise HTTPException(status_code=409, detail=f"Number {norm} is already claimed")
+
+        sync_enum_for_local_number(conn, row["number_e164"], sub["sip_username"], settings.sip_domain, row["label"])
+
+    return {**row, "id": str(row["id"])}
+
+
+@app.post("/api/v1/numbers/{number_id}/active-cli")
+def set_active_cli(
+    number_id: UUID,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    with conn.transaction():
+        target = conn.execute(
+            """
+            SELECT id, number_e164 FROM virtual_numbers
+            WHERE id = %s AND subscriber_id = %s AND is_active = TRUE
+            FOR UPDATE
+            """,
+            (number_id, sub["id"]),
+        ).fetchone()
+        if target is None:
+            raise HTTPException(status_code=404, detail="Number not owned by subscriber")
+
+        conn.execute(
+            "UPDATE virtual_numbers SET is_default_cli = FALSE WHERE subscriber_id = %s AND is_default_cli = TRUE",
+            (sub["id"],),
+        )
+        updated = conn.execute(
+            """
+            UPDATE virtual_numbers
+            SET is_default_cli = TRUE, pool_status = 'active', last_used_at = NOW()
+            WHERE id = %s
+            RETURNING id, number_e164, label, is_default_cli, pool_status
+            """,
+            (number_id,),
+        ).fetchone()
+    return {**updated, "id": str(updated["id"])}
+
+
+@app.post("/api/v1/numbers/{number_id}/release")
+def release_number(
+    number_id: UUID,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    with conn.transaction():
+        row = conn.execute(
+            """
+            UPDATE virtual_numbers
+            SET subscriber_id = NULL,
+                is_default_cli = FALSE,
+                pool_status = 'available',
+                claimed_at = NULL
+            WHERE id = %s AND subscriber_id = %s
+            RETURNING id, number_e164, pool_status
+            """,
+            (number_id, sub["id"]),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Number not owned by subscriber")
+        conn.execute(
+            """
+            UPDATE private_enum_records
+            SET is_reachable = FALSE, updated_at = NOW()
+            WHERE number_e164 = %s AND owner_type = 'local'
+            """,
+            (row["number_e164"],),
+        )
+    return {**row, "id": str(row["id"])}
+
+
+@app.get("/api/v1/numbers/pool")
+def get_pool_status(conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    counts = conn.execute(
+        """
+        SELECT pool_status, COUNT(*)::int AS count
+        FROM virtual_numbers
+        GROUP BY pool_status
+        """
+    ).fetchall()
+    rows = conn.execute(
+        """
+        SELECT vn.id, vn.number_e164, vn.number_type, vn.pool_status,
+               vn.is_default_cli, vn.label, vn.last_used_at, s.account_code
+        FROM virtual_numbers vn
+        LEFT JOIN subscribers s ON s.id = vn.subscriber_id
+        ORDER BY vn.pool_status, vn.number_e164
+        """
+    ).fetchall()
+    return {
+        "summary": {r["pool_status"]: r["count"] for r in counts},
+        "numbers": [{**r, "id": str(r["id"])} for r in rows],
+    }
+
+
+@app.post("/api/v1/numbers/pool/reclaim")
+def trigger_pool_reclaim(
+    payload: ReclaimRequest,
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    settings = get_settings()
+    idle_mins = settings.default_idle_reclaim_minutes if payload.idle_minutes is None else payload.idle_minutes
+    with conn.transaction():
+        reclaimed = reclaim_idle_numbers(conn, idle_mins)
+    return {
+        "idle_threshold_minutes": idle_mins,
+        "reclaimed_count": len(reclaimed),
+        "reclaimed": [
+            {
+                "id": str(r["id"]),
+                "number_e164": r["number_e164"],
+                "pool_status": r["pool_status"],
+                "previous_subscriber_id": str(r["previous_subscriber_id"]) if r["previous_subscriber_id"] else None,
+            }
+            for r in reclaimed
+        ],
+    }
+
+
+# -------------------- Private ENUM & Smart Hybrid Router --------------------
+
+
+@app.get("/api/v1/enum")
+def list_enum_records(conn: Connection = Depends(get_conn)) -> list[dict[str, Any]]:
+    return conn.execute(
+        """
+        SELECT id, number_e164, sip_uri, owner_type, priority, is_reachable, description, updated_at
+        FROM private_enum_records
+        ORDER BY owner_type, number_e164
+        """
+    ).fetchall()
+
+
+@app.post("/api/v1/enum", status_code=status.HTTP_201_CREATED)
+def upsert_enum_record(payload: EnumUpsertRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    norm = normalize_number(payload.number)
+    return conn.execute(
+        """
+        INSERT INTO private_enum_records (number_e164, sip_uri, owner_type, priority, is_reachable, description)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (number_e164) DO UPDATE
+            SET sip_uri = EXCLUDED.sip_uri,
+                owner_type = EXCLUDED.owner_type,
+                priority = EXCLUDED.priority,
+                is_reachable = EXCLUDED.is_reachable,
+                description = EXCLUDED.description,
+                updated_at = NOW()
+        RETURNING id, number_e164, sip_uri, owner_type, priority, is_reachable, description, updated_at
+        """,
+        (norm, payload.sip_uri, payload.owner_type, payload.priority, payload.is_reachable, payload.description),
+    ).fetchone()
+
+
+@app.get("/api/v1/route/resolve")
+def route_resolve_get(
+    target: str = Query(..., min_length=1),
+    caller: str | None = Query(default=None),
+    override_cli: str | None = Query(default=None),
+    call_id: str | None = Query(default=None),
+    log_cdr: bool = Query(default=True),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    with conn.transaction():
+        return resolve_route(conn, target, caller, override_cli, call_id, log_cdr)
+
+
+@app.post("/api/v1/route/resolve")
+def route_resolve_post(payload: RouteResolveRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    with conn.transaction():
+        return resolve_route(
+            conn,
+            payload.target,
+            payload.caller,
+            payload.override_cli,
+            payload.call_id,
+            payload.log_cdr,
+        )
+
+
+# -------------------- Call Detail Records --------------------
+
+
+@app.get("/api/v1/cdrs")
+def list_cdrs(
+    limit: int = Query(default=50, ge=1, le=500),
+    route_decision: Literal["ROUTE_FREE_IP", "ROUTE_MOCK_CARRIER"] | None = Query(default=None),
+    conn: Connection = Depends(get_conn),
+) -> list[dict[str, Any]]:
+    if route_decision:
+        rows = conn.execute(
+            """
+            SELECT * FROM call_detail_records
+            WHERE route_decision = %s
+            ORDER BY id DESC
+            LIMIT %s
+            """,
+            (route_decision, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM call_detail_records ORDER BY id DESC LIMIT %s",
+            (limit,),
+        ).fetchall()
+    for r in rows:
+        r["cost_per_min_inr"] = float(r["cost_per_min_inr"])
+        r["estimated_cost_inr"] = float(r["estimated_cost_inr"])
+    return rows
+
+
+@app.post("/api/v1/cdrs/complete")
+def finalize_cdr(payload: CdrCompleteRequest, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    with conn.transaction():
+        updated = complete_cdr(conn, payload.call_id, payload.disposition, payload.duration_sec, payload.billsec)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"No CDR found for call_id={payload.call_id}")
+    updated["cost_per_min_inr"] = float(updated["cost_per_min_inr"])
+    updated["estimated_cost_inr"] = float(updated["estimated_cost_inr"])
+    return updated

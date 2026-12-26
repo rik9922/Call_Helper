@@ -1,0 +1,125 @@
+export interface Subscriber {
+  id: string;
+  account_code: string;
+  display_name: string;
+  email: string | null;
+  sip_username: string;
+  sip_realm: string;
+  auth_method: string;
+  has_ed25519_key: boolean;
+  is_active: boolean;
+}
+
+export interface VirtualNumber {
+  id: string;
+  number_e164: string;
+  number_type: "internal_ip" | "virtual_did" | "mock_carrier";
+  label: string;
+  is_default_cli: boolean;
+  pool_status: "available" | "active" | "idle" | "reclaimed";
+  is_active?: boolean;
+  account_code?: string | null;
+  claimed_at?: string | null;
+  last_used_at?: string | null;
+}
+
+export interface NumbersResponse {
+  account_code: string;
+  active_cli: string;
+  numbers: VirtualNumber[];
+}
+
+export interface PoolResponse {
+  summary: Record<string, number>;
+  numbers: VirtualNumber[];
+}
+
+export interface RouteResolution {
+  call_id: string;
+  callee_raw: string;
+  callee_normalized: string;
+  route_decision: "ROUTE_FREE_IP" | "ROUTE_MOCK_CARRIER";
+  owner_type: string;
+  sip_target: string;
+  dial_target: string;
+  resolved_cli: string;
+  cost_per_min_inr: number;
+  reason: string;
+  cdr_id: number | null;
+}
+
+export interface CdrRecord {
+  id: number;
+  call_id: string;
+  caller_account: string | null;
+  caller_cli: string;
+  callee_raw: string;
+  callee_normalized: string;
+  route_decision: "ROUTE_FREE_IP" | "ROUTE_MOCK_CARRIER";
+  sip_target: string;
+  cost_per_min_inr: number;
+  estimated_cost_inr: number;
+  disposition: "ROUTED" | "ANSWERED" | "NO_ANSWER" | "BUSY" | "FAILED";
+  duration_sec: number;
+  billsec: number;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export interface EnumRecord {
+  id: number;
+  number_e164: string;
+  sip_uri: string;
+  owner_type: "local" | "peered_voip";
+  priority: number;
+  is_reachable: boolean;
+  description: string;
+  updated_at: string;
+}
+
+export interface SipCredentials {
+  sip_username: string;
+  sip_password: string;
+  sip_domain: string;
+  sip_uri: string;
+  wss_url: string;
+  ice_servers: RTCIceServer[];
+}
+
+export type RegistrationStatus = "DISCONNECTED" | "CONNECTING" | "REGISTERED" | "RECONNECTING" | "ERROR";
+
+export type CallPhase = "IDLE" | "OUTGOING" | "INCOMING" | "ESTABLISHED";
+
+export interface WebRtcTelemetry {
+  iceConnectionState: RTCIceConnectionState | "none";
+  connectionState: RTCPeerConnectionState | "none";
+  iceGatheringState: RTCIceGatheringState | "none";
+  candidatePairType: string;
+  codec: string;
+  rttMs: number | null;
+  packetLossPct: number | null;
+  bytesSent: number;
+  bytesReceived: number;
+  packetsSent: number;
+  packetsReceived: number;
+  packetsLost: number;
+  iceRestartCount: number;
+  lastUpdated: number | null;
+}
+
+export const EMPTY_TELEMETRY: WebRtcTelemetry = {
+  iceConnectionState: "none",
+  connectionState: "none",
+  iceGatheringState: "none",
+  candidatePairType: "-",
+  codec: "-",
+  rttMs: null,
+  packetLossPct: null,
+  bytesSent: 0,
+  bytesReceived: 0,
+  packetsSent: 0,
+  packetsReceived: 0,
+  packetsLost: 0,
+  iceRestartCount: 0,
+  lastUpdated: null,
+};

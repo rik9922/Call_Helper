@@ -1,0 +1,204 @@
+# Call_Helper Phase 1 — Local Telecom Switch + Mock Carrier Lab (₹0, macOS Apple Silicon / OrbStack)
+# All container images verified linux/arm64 native.
+
+networks:
+  callnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  postgres_data:
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    platform: linux/arm64
+    container_name: callhelper-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      callnet:
+        ipv4_address: 172.28.0.10
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  coturn:
+    image: coturn/coturn:4.19.2-debian
+    platform: linux/arm64
+    container_name: callhelper-coturn
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/etc/coturn/entrypoint.sh"]
+    environment:
+      HOST_LAN_IP: ${HOST_LAN_IP}
+      TURN_REALM: ${TURN_REALM}
+      TURN_AUTH_SECRET: ${TURN_AUTH_SECRET}
+    ports:
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      - "5349:5349/tcp"
+      - "49160-49200:49160-49200/udp"
+    volumes:
+      - ./coturn/turnserver.conf.tmpl:/etc/coturn/turnserver.conf.tmpl:ro
+      - ./coturn/entrypoint.sh:/etc/coturn/entrypoint.sh:ro
+      - ./certs:/etc/coturn/certs:ro
+    networks:
+      callnet:
+        ipv4_address: 172.28.0.50
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qi ':0D96 ' /proc/net/udp && grep -qi ':0D96 ' /proc/net/tcp"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  asterisk-core:
+    image: andrius/asterisk:22.12.0_debian-trixie
+    platform: linux/arm64
+    container_name: callhelper-asterisk-core
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/opt/callhelper/entrypoint.sh"]
+    environment:
+      HOST_LAN_IP: ${HOST_LAN_IP}
+      SIP_DOMAIN: ${SIP_DOMAIN}
+      SIP_PASS_1001: ${SIP_PASS_1001}
+      SIP_PASS_1002: ${SIP_PASS_1002}
+      SIP_PASS_1003: ${SIP_PASS_1003}
+      CLI_1001: ${CLI_1001}
+      CLI_1002: ${CLI_1002}
+      CLI_1003: ${CLI_1003}
+      TRUNK_AUTH_USER: ${TRUNK_AUTH_USER}
+      TRUNK_AUTH_PASS: ${TRUNK_AUTH_PASS}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      coturn:
+        condition: service_started
+    ports:
+      - "15060:5060/udp"
+      - "127.0.0.1:8088:8088/tcp"
+      - "8089:8089/tcp"
+      - "10000-10099:10000-10099/udp"
+    volumes:
+      - ./asterisk-core/entrypoint.sh:/opt/callhelper/entrypoint.sh:ro
+      - ./asterisk-core/config/pjsip.conf.tmpl:/opt/callhelper/pjsip.conf.tmpl:ro
+      - ./asterisk-core/config/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./asterisk-core/config/http.conf:/etc/asterisk/http.conf:ro
+      - ./asterisk-core/config/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./asterisk-core/config/logger.conf:/etc/asterisk/logger.conf:ro
+      - ./certs:/etc/asterisk/certs:ro
+    networks:
+      callnet:
+        ipv4_address: 172.28.0.30
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  asterisk-mock-carrier:
+    image: andrius/asterisk:22.12.0_debian-trixie
+    platform: linux/arm64
+    container_name: callhelper-mock-carrier
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/opt/callhelper/entrypoint.sh"]
+    environment:
+      SIP_DOMAIN: ${SIP_DOMAIN}
+      TRUNK_AUTH_USER: ${TRUNK_AUTH_USER}
+      TRUNK_AUTH_PASS: ${TRUNK_AUTH_PASS}
+    ports:
+      - "127.0.0.1:25060:5060/udp"
+      - "10200-10299:10200-10299/udp"
+    volumes:
+      - ./asterisk-mock-carrier/entrypoint.sh:/opt/callhelper/entrypoint.sh:ro
+      - ./asterisk-mock-carrier/config/pjsip.conf.tmpl:/opt/callhelper/pjsip.conf.tmpl:ro
+      - ./asterisk-mock-carrier/config/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./asterisk-mock-carrier/config/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./asterisk-mock-carrier/config/logger.conf:/etc/asterisk/logger.conf:ro
+    networks:
+      callnet:
+        ipv4_address: 172.28.0.40
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  kamailio:
+    image: ghcr.io/kamailio/kamailio:6.1.6-trixie
+    platform: linux/arm64
+    container_name: callhelper-kamailio
+    restart: unless-stopped
+    depends_on:
+      asterisk-core:
+        condition: service_healthy
+      asterisk-mock-carrier:
+        condition: service_healthy
+    command: ["-DD", "-E", "-f", "/etc/kamailio/kamailio.cfg"]
+    ports:
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+      - "5061:5061/tcp"
+      - "8080:8080/tcp"
+      - "8443:8443/tcp"
+    volumes:
+      - ./kamailio/kamailio.cfg:/etc/kamailio/kamailio.cfg:ro
+      - ./kamailio/tls.cfg:/etc/kamailio/tls.cfg:ro
+      - ./certs:/etc/kamailio/certs:ro
+    networks:
+      callnet:
+        ipv4_address: 172.28.0.20
+    healthcheck:
+      test: ["CMD-SHELL", "kamailio -c -f /etc/kamailio/kamailio.cfg >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  control-api:
+    build:
+      context: ../control-api
+      dockerfile: Dockerfile
+    platform: linux/arm64
+    container_name: callhelper-control-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_HOST: 172.28.0.10
+      POSTGRES_PORT: "5432"
+      HOST_LAN_IP: ${HOST_LAN_IP}
+      SIP_DOMAIN: ${SIP_DOMAIN}
+      SIP_PASS_1001: ${SIP_PASS_1001}
+      SIP_PASS_1002: ${SIP_PASS_1002}
+      SIP_PASS_1003: ${SIP_PASS_1003}
+      TURN_REALM: ${TURN_REALM}
+      TURN_AUTH_SECRET: ${TURN_AUTH_SECRET}
+      MOCK_CARRIER_TRUNK: kamailio-trunk
+      MOCK_CARRIER_RATE_PER_MIN_INR: ${MOCK_CARRIER_RATE_PER_MIN_INR:-0.3500}
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      callnet:
+        ipv4_address: 172.28.0.60
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10

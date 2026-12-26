@@ -1,0 +1,65 @@
+"""Runtime configuration for Call_Helper Control Plane API.
+
+All secrets are loaded strictly from environment variables (never hardcoded).
+"""
+
+from __future__ import annotations
+
+import os
+from decimal import Decimal
+
+
+class Settings:
+    def __init__(self) -> None:
+        self.database_url: str = os.environ.get(
+            "DATABASE_URL",
+            self._build_db_url(),
+        )
+        self.jwt_secret: str = os.environ["JWT_SECRET"]
+        self.jwt_algorithm: str = "HS256"
+        self.jwt_expire_minutes: int = int(os.environ.get("JWT_EXPIRE_MINUTES", "60"))
+        self.challenge_ttl_seconds: int = int(os.environ.get("CHALLENGE_TTL_SECONDS", "120"))
+        self.sip_domain: str = os.environ.get("SIP_DOMAIN", "callhelper.local")
+        self.mock_carrier_trunk: str = os.environ.get("MOCK_CARRIER_TRUNK", "kamailio-trunk")
+        self.mock_carrier_rate_per_min_inr: Decimal = Decimal(
+            os.environ.get("MOCK_CARRIER_RATE_PER_MIN_INR", "0.3500")
+        )
+        self.default_idle_reclaim_minutes: int = int(
+            os.environ.get("DEFAULT_IDLE_RECLAIM_MINUTES", "1440")
+        )
+        self.host_lan_ip: str = os.environ.get("HOST_LAN_IP", "127.0.0.1")
+        self.asterisk_wss_port: int = int(os.environ.get("ASTERISK_WSS_PORT", "8089"))
+        self.turn_realm: str = os.environ.get("TURN_REALM", self.sip_domain)
+        self.turn_auth_secret: str = os.environ.get("TURN_AUTH_SECRET", "")
+        self.sip_seed_passwords: dict[str, str] = {
+            acct: os.environ[f"SIP_PASS_{acct}"]
+            for acct in ("1001", "1002", "1003")
+            if os.environ.get(f"SIP_PASS_{acct}")
+        }
+        self.cors_origins: list[str] = [
+            o.strip()
+            for o in os.environ.get(
+                "CORS_ORIGINS",
+                f"https://localhost:3000,https://127.0.0.1:3000,https://{self.host_lan_ip}:3000,http://localhost:3000",
+            ).split(",")
+            if o.strip()
+        ]
+
+    @staticmethod
+    def _build_db_url() -> str:
+        user = os.environ.get("POSTGRES_USER", "callhelper")
+        password = os.environ.get("POSTGRES_PASSWORD", "")
+        host = os.environ.get("POSTGRES_HOST", "postgres")
+        port = os.environ.get("POSTGRES_PORT", "5432")
+        db = os.environ.get("POSTGRES_DB", "callhelper")
+        return f"postgresql://{user}:{password}@{host}:{port}/{db}"
+
+
+_settings: Settings | None = None
+
+
+def get_settings() -> Settings:
+    global _settings
+    if _settings is None:
+        _settings = Settings()
+    return _settings
