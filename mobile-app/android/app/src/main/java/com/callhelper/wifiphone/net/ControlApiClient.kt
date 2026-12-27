@@ -237,6 +237,7 @@ class ControlApiClient(private var serverHost: String) {
                 sipUri = obj.getString("sip_uri"),
                 wssUrl = obj.getString("wss_url"),
                 iceServers = iceList,
+                signalWssUrl = obj.optString("signal_wss_url", ""),
             )
         }
     }

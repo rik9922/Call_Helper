@@ -74,6 +74,7 @@ class WebRtcAudioEngine(private val context: Context) {
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
             iceTransportsType = PeerConnection.IceTransportsType.ALL
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
         }
 
         val gatheringDone = CompletableDeferred<Unit>()
@@ -177,6 +178,53 @@ class WebRtcAudioEngine(private val context: Context) {
         }
         Log.i(TAG, "ANSWER_SDP_SUMMARY (cands=$gatheredCount):\n" + candLines.joinToString("\n"))
         return finalSdp
+    }
+
+    fun isActive(): Boolean = peerConnection != null
+
+    suspend fun restartIceOffer(): String {
+        val pc = peerConnection ?: throw IllegalStateException("No active PeerConnection")
+        val gatheringDone = CompletableDeferred<Unit>()
+        val firstCand = CompletableDeferred<Unit>()
+        lastGatheringDone = gatheringDone
+        firstCandidate = firstCand
+        gatheredCount = 0
+
+        pc.restartIce()
+        val constraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+            mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+        }
+        val offer = createOfferSuspend(pc, constraints)
+        setLocalSuspend(pc, offer)
+        withTimeoutOrNull(2500L) { firstCand.await() }
+        if (!gatheringDone.isCompleted) {
+            withTimeoutOrNull(600L) { gatheringDone.await() }
+        }
+        return pc.localDescription?.description ?: offer.description
+    }
+
+    suspend fun handleRemoteReOffer(remoteOfferSdp: String): String {
+        val pc = peerConnection ?: throw IllegalStateException("No active PeerConnection")
+        val gatheringDone = CompletableDeferred<Unit>()
+        val firstCand = CompletableDeferred<Unit>()
+        lastGatheringDone = gatheringDone
+        firstCandidate = firstCand
+        gatheredCount = 0
+
+        setRemoteSuspend(pc, SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp))
+        val constraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+        }
+        val answer = createAnswerSuspend(pc, constraints)
+        setLocalSuspend(pc, answer)
+        withTimeoutOrNull(2500L) { firstCand.await() }
+        if (!gatheringDone.isCompleted) {
+            withTimeoutOrNull(600L) { gatheringDone.await() }
+        }
+        return pc.localDescription?.description ?: answer.description
     }
 
     suspend fun applyRemoteAnswerSdp(remoteAnswerSdp: String) {

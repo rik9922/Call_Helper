@@ -35,6 +35,7 @@ data class SipCredentials(
     val sipUri: String,
     val wssUrl: String,
     val iceServers: List<SipIceServer>,
+    val signalWssUrl: String = "",
 )
 
 enum class CallPhase {
@@ -62,6 +63,8 @@ data class PhoneUiState(
     val numbers: List<VirtualNumberItem> = emptyList(),
     val activeCli: String = "",
     val regStatus: String = "DISCONNECTED",
+    val signalStatus: String = "DISCONNECTED",
+    val iceRestartCount: Int = 0,
     val callPhase: CallPhase = CallPhase.IDLE,
     val remoteParty: String = "",
     val isMuted: Boolean = false,

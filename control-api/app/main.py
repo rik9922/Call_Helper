@@ -57,6 +57,7 @@ from app.security import (
     verify_ed25519_signature,
     verify_password,
 )
+from app.signaling_ws import router as signaling_router
 
 
 def _provision_pjsip_realtime(
@@ -71,9 +72,11 @@ def _provision_pjsip_realtime(
     cid_num = caller_cli or account_code
     conn.execute(
         """
-        INSERT INTO ps_aors (id, max_contacts, remove_existing, qualify_frequency, support_path)
-        VALUES (%s, 5, 'yes', 30, 'yes')
-        ON CONFLICT (id) DO NOTHING
+        INSERT INTO ps_aors (id, max_contacts, remove_existing, remove_unavailable, qualify_frequency, support_path, outbound_proxy)
+        VALUES (%s, 5, 'yes', 'yes', 30, 'yes', 'sip:172.28.0.20:5060^3Blr^3Bhide')
+        ON CONFLICT (id) DO UPDATE
+            SET remove_unavailable = 'yes',
+                outbound_proxy = EXCLUDED.outbound_proxy
         """,
         (account_code,),
     )
@@ -96,19 +99,24 @@ def _provision_pjsip_realtime(
         INSERT INTO ps_endpoints (
             id, aors, auth, context, disallow, allow,
             direct_media, rtp_symmetric, force_rport, rewrite_contact,
+            transport, outbound_proxy,
             webrtc, dtls_auto_generate_cert, trust_id_inbound, send_pai,
             callerid, max_audio_streams, max_video_streams,
             rtp_timeout, rtp_timeout_hold, timers, timers_min_se, timers_sess_expires
         )
         VALUES (
             %s, %s, %s, 'from-internal', 'all', 'opus,ulaw,alaw',
-            'no', 'yes', 'yes', 'yes',
+            'no', 'yes', 'yes', 'no',
+            'transport-udp', NULL,
             'yes', 'yes', 'yes', 'yes',
             %s, 1, 0,
             30, 300, 'yes', 90, 1800
         )
         ON CONFLICT (id) DO UPDATE
-            SET rtp_timeout = COALESCE(ps_endpoints.rtp_timeout, EXCLUDED.rtp_timeout),
+            SET rewrite_contact = 'no',
+                transport = 'transport-udp',
+                outbound_proxy = NULL,
+                rtp_timeout = COALESCE(ps_endpoints.rtp_timeout, EXCLUDED.rtp_timeout),
                 rtp_timeout_hold = COALESCE(ps_endpoints.rtp_timeout_hold, EXCLUDED.rtp_timeout_hold),
                 timers = COALESCE(ps_endpoints.timers, EXCLUDED.timers),
                 timers_min_se = COALESCE(ps_endpoints.timers_min_se, EXCLUDED.timers_min_se),
@@ -760,7 +768,8 @@ def get_sip_credentials(
         "sip_password": sip_password,
         "sip_domain": sip_realm,
         "sip_uri": f"sip:{sub['sip_username']}@{sip_realm}",
-        "wss_url": f"wss://{ws_host}:{settings.asterisk_wss_port}/ws",
+        "wss_url": f"wss://{ws_host}:{settings.sip_wss_port}/ws",
+        "signal_wss_url": f"wss://{ws_host}:{settings.signal_wss_port}/api/v1/ws/signal",
         "network_mode": settings.network_mode,
         "media_ip": ice_host,
         "ice_servers": [
@@ -774,6 +783,11 @@ def get_sip_credentials(
                     },
                     {
                         "urls": f"turn:{ice_host}:3478?transport=tcp",
+                        "username": turn_username,
+                        "credential": turn_credential,
+                    },
+                    {
+                        "urls": f"turns:{ice_host}:{settings.turn_tls_port}?transport=tcp",
                         "username": turn_username,
                         "credential": turn_credential,
                     },
@@ -1438,3 +1452,6 @@ def api_push_incoming_call(
             caller_cli=payload.caller_cli.strip(),
             ttl_seconds=payload.ttl_seconds,
         )
+
+
+app.include_router(signaling_router)

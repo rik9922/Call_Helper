@@ -128,7 +128,7 @@ services:
     ports:
       - "127.0.0.1:15060:5060/udp"
       - "127.0.0.1:8088:8088/tcp"
-      - "8089:8089/tcp"
+      - "127.0.0.1:8089:8089/tcp"
       - "10000-10099:10000-10099/udp"
     volumes:
       - ./asterisk-core/entrypoint.sh:/opt/callhelper/entrypoint.sh:ro
@@ -263,6 +263,9 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://172.28.0.15:6379/0}
       REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-30}
       STALE_ROUTED_REAPER_MINUTES: ${STALE_ROUTED_REAPER_MINUTES:-10}
+      SIP_WSS_PORT: ${SIP_WSS_PORT:-8443}
+      SIGNAL_WSS_PORT: ${SIGNAL_WSS_PORT:-8444}
+      TURN_TLS_PORT: ${TURN_TLS_PORT:-5349}
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -298,7 +301,7 @@ services:
       PUSH_PROVIDER: ${PUSH_PROVIDER:-disabled}
       FIREBASE_SERVICE_ACCOUNT_PATH: ${FIREBASE_SERVICE_ACCOUNT_PATH:-}
       PUSH_WAKE_WAIT_SECONDS: ${PUSH_WAKE_WAIT_SECONDS:-7}
-      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1,::1,172.28.0.1}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1,::1,172.28.0.1,172.28.0.80}
       PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET:-}
       SIP_DERIVATION_KEY: ${SIP_DERIVATION_KEY:-}
       SIP_KEY_VERSION: ${SIP_KEY_VERSION:-1}
@@ -317,6 +320,30 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  edge:
+    image: caddy:2-alpine
+    platform: linux/arm64
+    container_name: callhelper-edge
+    restart: unless-stopped
+    depends_on:
+      control-api:
+        condition: service_healthy
+    environment:
+      PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET:-}
+    ports:
+      - "8444:8444/tcp"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/etc/caddy/certs:ro
+    networks:
+      callnet:
+        ipv4_address: 172.28.0.80
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --no-check-certificate -O - https://127.0.0.1:8444/health >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
   control-api-test:
     profiles: ["test"]

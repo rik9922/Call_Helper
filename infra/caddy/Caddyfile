@@ -1,0 +1,20 @@
+# Call_Helper Gate 5 — TLS Edge for Unified JSON/WSS Signaling Gateway (ADR-01)
+# Strictly allowlists /health and /api/v1/ws/signal only; all other paths return 404.
+:8444 {
+    tls /etc/caddy/certs/localhost+lan.pem /etc/caddy/certs/localhost+lan-key.pem
+
+    @allowed {
+        path /health /api/v1/ws/signal
+    }
+
+    handle @allowed {
+        reverse_proxy 172.28.0.60:8000 {
+            header_up X-Proxy-Secret {$PROXY_SHARED_SECRET}
+            header_up X-Forwarded-Proto https
+        }
+    }
+
+    handle {
+        respond "Not Found" 404
+    }
+}

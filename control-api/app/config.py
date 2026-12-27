@@ -45,6 +45,9 @@ class Settings:
             else os.environ.get("EXTERNAL_MEDIA_IP") or self.host_lan_ip
         )
         self.asterisk_wss_port: int = int(os.environ.get("ASTERISK_WSS_PORT", "8089"))
+        self.sip_wss_port: int = int(os.environ.get("SIP_WSS_PORT", "8443") or "8443")
+        self.signal_wss_port: int = int(os.environ.get("SIGNAL_WSS_PORT", "8444") or "8444")
+        self.turn_tls_port: int = int(os.environ.get("TURN_TLS_PORT", "5349") or "5349")
         self.turn_realm: str = os.environ.get("TURN_REALM", self.sip_domain)
         self.turn_auth_secret: str = os.environ.get("TURN_AUTH_SECRET", "")
         self.asterisk_ari_url: str = os.environ.get("ASTERISK_ARI_URL", "").rstrip("/")
@@ -66,7 +69,7 @@ class Settings:
         # Phase 17 security hardening: spoof-proof proxy trust, SIP key separation, invite-only signup
         self.trusted_proxies: set[str] = {
             h.strip()
-            for h in os.environ.get("TRUSTED_PROXIES", "127.0.0.1,::1,172.28.0.1").split(",")
+            for h in os.environ.get("TRUSTED_PROXIES", "127.0.0.1,::1,172.28.0.1,172.28.0.80").split(",")
             if h.strip()
         }
         self.proxy_shared_secret: str = os.environ.get("PROXY_SHARED_SECRET", "").strip()

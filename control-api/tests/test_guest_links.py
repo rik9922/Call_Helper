@@ -97,7 +97,8 @@ def test_guest_link_create_accept_single_use_and_hangup_cleanup(client: TestClie
         assert acc_body["status"] == "ACTIVE"
         assert acc_body["sip_username"] == guest_user
         assert acc_body["target_account"] == acct
-        assert acc_body["wss_url"] == "wss://192.168.1.38:8089/ws"
+        assert acc_body["wss_url"] == "wss://192.168.1.38:8443/ws"
+        assert any(s["urls"].startswith("turns:") for s in acc_body["ice_servers"])
 
         # 4. Second accept on same single-use token is rejected (410 Gone)
         acc2 = client.post(f"/api/v1/guest-links/{token}/accept", json={"host": "192.168.1.38"})

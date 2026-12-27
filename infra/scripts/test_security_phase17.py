@@ -107,9 +107,10 @@ def test_c1_unauth_invite_rejected() -> bool:
 
 
 def test_loopback_port_bindings() -> bool:
-    print("\n=== 2. H3/M4: Loopback-Only Bindings (15060, 5060, 8080) ===")
+    print("\n=== 2. H3/M4/DEF-17: Loopback-Only Bindings (15060, 8089, 5060, 8080) ===")
     checks = [
         ("callhelper-asterisk-core", "5060/udp", "127.0.0.1:15060"),
+        ("callhelper-asterisk-core", "8089/tcp", "127.0.0.1:8089"),
         ("callhelper-kamailio", "5060/udp", "127.0.0.1:5060"),
         ("callhelper-kamailio", "5060/tcp", "127.0.0.1:5060"),
         ("callhelper-kamailio", "8080/tcp", "127.0.0.1:8080"),

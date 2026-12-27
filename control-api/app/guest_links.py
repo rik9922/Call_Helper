@@ -123,7 +123,7 @@ def _build_guest_sip_credentials(
         "sip_password": sip_password,
         "sip_domain": sip_realm,
         "sip_uri": f"sip:{guest_sip_user}@{sip_realm}",
-        "wss_url": f"wss://{ws_host}:{settings.asterisk_wss_port}/ws",
+        "wss_url": f"wss://{ws_host}:{settings.sip_wss_port}/ws",
         "ice_servers": [
             {"urls": f"stun:{ice_host}:3478"},
             *(
@@ -135,6 +135,11 @@ def _build_guest_sip_credentials(
                     },
                     {
                         "urls": f"turn:{ice_host}:3478?transport=tcp",
+                        "username": turn_username,
+                        "credential": turn_credential,
+                    },
+                    {
+                        "urls": f"turns:{ice_host}:{settings.turn_tls_port}?transport=tcp",
                         "username": turn_username,
                         "credential": turn_credential,
                     },
@@ -170,8 +175,8 @@ def create_guest_link(
     # (restricted by sub-smart-route strictly to calling `creator_account` only — zero toll fraud)
     conn.execute(
         """
-        INSERT INTO ps_aors (id, max_contacts, remove_existing, qualify_frequency, support_path)
-        VALUES (%s, 1, 'yes', 30, 'yes')
+        INSERT INTO ps_aors (id, max_contacts, remove_existing, remove_unavailable, qualify_frequency, support_path, outbound_proxy)
+        VALUES (%s, 1, 'yes', 'yes', 30, 'yes', 'sip:172.28.0.20:5060^3Blr^3Bhide')
         """,
         (guest_sip_user,),
     )
@@ -187,13 +192,15 @@ def create_guest_link(
         INSERT INTO ps_endpoints (
             id, aors, auth, context, disallow, allow,
             direct_media, rtp_symmetric, force_rport, rewrite_contact,
+            transport, outbound_proxy,
             webrtc, dtls_auto_generate_cert, trust_id_inbound, send_pai,
             callerid, max_audio_streams, max_video_streams,
             rtp_timeout, rtp_timeout_hold, timers, timers_min_se, timers_sess_expires
         )
         VALUES (
             %s, %s, %s, 'from-guest', 'all', 'opus,ulaw,alaw',
-            'no', 'yes', 'yes', 'yes',
+            'no', 'yes', 'yes', 'no',
+            'transport-udp', NULL,
             'yes', 'yes', 'yes', 'yes',
             %s, 1, 0,
             30, 300, 'yes', 90, 1800

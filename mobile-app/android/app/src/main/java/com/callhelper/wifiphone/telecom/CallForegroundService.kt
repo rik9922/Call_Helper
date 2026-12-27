@@ -21,12 +21,15 @@ import com.callhelper.wifiphone.BuildConfig
 import com.callhelper.wifiphone.CallHelperApp
 import com.callhelper.wifiphone.net.CallPhase
 import com.callhelper.wifiphone.net.ControlApiClient
+import com.callhelper.wifiphone.net.JsonSignalClient
 import com.callhelper.wifiphone.net.KeystoreEd25519
+import com.callhelper.wifiphone.net.NetworkMonitorHelper
 import com.callhelper.wifiphone.net.PhoneUiState
 import com.callhelper.wifiphone.net.SecureSessionStore
 import com.callhelper.wifiphone.net.SipCredentials
 import com.callhelper.wifiphone.net.SubscriberInfo
 import com.callhelper.wifiphone.sip.SipWssClient
+import org.json.JSONObject
 import com.callhelper.wifiphone.ui.IncomingCallActivity
 import com.callhelper.wifiphone.ui.MainActivity
 import com.callhelper.wifiphone.webrtc.WebRtcAudioEngine
@@ -48,7 +51,7 @@ import kotlinx.coroutines.launch
  * power-save packet loss!), registering incoming calls with Jetpack Core-Telecom,
  * and firing full-screen lock-screen notifications.
  */
-class CallForegroundService : Service(), SipWssClient.Listener {
+class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHelper.Listener, JsonSignalClient.Listener {
 
     inner class LocalBinder : Binder() {
         val service: CallForegroundService get() = this@CallForegroundService
@@ -66,12 +69,18 @@ class CallForegroundService : Service(), SipWssClient.Listener {
     private var ringtone: Ringtone? = null
 
     private var sipClient: SipWssClient? = null
+    private var jsonSignalClient: JsonSignalClient? = null
+    private var networkMonitor: NetworkMonitorHelper? = null
     private var currentCreds: SipCredentials? = null
     private var incomingCallId: String? = null
     private var incomingOfferSdp: String? = null
     private var pendingWakeCallId: String? = null
     @Volatile
     private var isAnswering: Boolean = false
+    @Volatile
+    private var isRestartingIce: Boolean = false
+    @Volatile
+    private var iceRestartStartMs: Long = 0L
     private var statsJob: Job? = null
     private var callStartMs: Long = 0L
 
@@ -107,6 +116,7 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         wifiLock = wm.createWifiLock(lockMode, "callhelper:low_latency_voip").apply {
             setReferenceCounted(false)
         }
+        networkMonitor = NetworkMonitorHelper(this, this).also { it.start() }
         startFgNotification("SIM-less Wi-Fi calling idle")
         Log.i(TAG, "CallForegroundService created")
     }
@@ -143,6 +153,17 @@ class CallForegroundService : Service(), SipWssClient.Listener {
                         Log.e(TAG, "Auto-login failed: ${e.message}")
                         _uiState.update { it.copy(lastEvent = "Login error: ${e.message}") }
                     }
+                }
+            }
+            ACTION_DEBUG_CALL -> {
+                if (BuildConfig.DEBUG) {
+                    val target = intent.getStringExtra("target")?.trim().orEmpty()
+                    if (target.isNotBlank()) placeCall(target)
+                }
+            }
+            ACTION_DEBUG_HANGUP -> {
+                if (BuildConfig.DEBUG) {
+                    hangupCall()
                 }
             }
         }
@@ -198,6 +219,14 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         }
         sipClient?.disconnect()
         sipClient = SipWssClient(creds, this).also { it.connect() }
+        jsonSignalClient?.disconnect()
+        if (creds.signalWssUrl.isNotBlank()) {
+            jsonSignalClient = JsonSignalClient(
+                signalWssUrl = creds.signalWssUrl,
+                jwtProvider = { apiClient.jwtToken },
+                listener = this,
+            ).also { it.connect() }
+        }
         syncPushTokenAsync()
     }
 
@@ -430,6 +459,8 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         hangupCall()
         sipClient?.disconnect()
         sipClient = null
+        jsonSignalClient?.disconnect()
+        jsonSignalClient = null
         currentCreds = null
         apiClient.jwtToken = null
         _uiState.update {
@@ -441,7 +472,85 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         startFgNotification("Signed out")
     }
 
+    // ---- NetworkMonitorHelper.Listener ----
+
+    override fun onNetworkLost() {
+        Log.i(TAG, "NET_LOST observed by CallForegroundService")
+        _uiState.update { it.copy(lastEvent = "Network lost — awaiting reconnect") }
+    }
+
+    override fun onNetworkRestored(transportLabel: String, switched: Boolean) {
+        Log.i(TAG, "NET_RESTORED transport=$transportLabel switched=$switched")
+        sipClient?.forceReconnectNow()
+        jsonSignalClient?.forceReconnectNow()
+        if (_uiState.value.callPhase == CallPhase.ESTABLISHED && webrtc.isActive() && !isRestartingIce) {
+            isRestartingIce = true
+            iceRestartStartMs = System.currentTimeMillis()
+            serviceScope.launch {
+                try {
+                    // Brief wait for WSS transport to re-register before sending re-INVITE
+                    val deadline = System.currentTimeMillis() + 3000L
+                    while (_uiState.value.regStatus != "REGISTERED" && System.currentTimeMillis() < deadline) {
+                        delay(150L)
+                    }
+                    delay(200L)
+                    Log.i(TAG, "ICE_RESTART_TRIGGERED transport=$transportLabel")
+                    val newOffer = webrtc.restartIceOffer()
+                    sipClient?.sendReInvite(newOffer)
+                    _uiState.update {
+                        it.copy(
+                            iceRestartCount = it.iceRestartCount + 1,
+                            lastEvent = "ICE restart sent ($transportLabel)",
+                        )
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "ICE restart failed: ${e.message}")
+                    isRestartingIce = false
+                }
+            }
+        }
+    }
+
+    // ---- JsonSignalClient.Listener ----
+
+    override fun onSignalStatusChanged(status: String, detail: String) {
+        Log.i(TAG, "SIGNAL_STATUS -> $status ($detail)")
+        _uiState.update { it.copy(signalStatus = status) }
+    }
+
+    override fun onSignalMessage(msg: JSONObject) {
+        Log.d(TAG, "SIGNAL_MSG type=${msg.optString("type")}")
+    }
+
     // ---- SipWssClient.Listener ----
+
+    override fun onIncomingReInvite(callId: String, sdpOffer: String) {
+        if (!webrtc.isActive()) return
+        serviceScope.launch {
+            runCatching {
+                val answerSdp = webrtc.handleRemoteReOffer(sdpOffer)
+                sipClient?.answerReInvite(callId, answerSdp)
+                Log.i(TAG, "Answered incoming re-INVITE callId=$callId")
+            }.onFailure { err ->
+                Log.w(TAG, "Failed answering re-INVITE: ${err.message}")
+            }
+        }
+    }
+
+    override fun onReInviteAnswered(callId: String, sdpAnswer: String) {
+        serviceScope.launch {
+            runCatching {
+                webrtc.applyRemoteAnswerSdp(sdpAnswer)
+                val elapsed = if (iceRestartStartMs > 0L) System.currentTimeMillis() - iceRestartStartMs else -1L
+                Log.i(TAG, "ICE_RESTART_COMPLETE callId=$callId elapsedMs=$elapsed")
+                _uiState.update { it.copy(lastEvent = "ICE recovered (${elapsed}ms)") }
+            }.onFailure { err ->
+                Log.w(TAG, "Failed applying re-INVITE answer: ${err.message}")
+            }.also {
+                isRestartingIce = false
+            }
+        }
+    }
 
     override fun onRegistrationChanged(status: String, detail: String) {
         Log.i(TAG, "SIP REG -> $status ($detail)")
@@ -612,7 +721,9 @@ class CallForegroundService : Service(), SipWssClient.Listener {
 
     override fun onDestroy() {
         stopRingtone()
+        networkMonitor?.stop()
         sipClient?.disconnect()
+        jsonSignalClient?.disconnect()
         webrtc.close()
         super.onDestroy()
     }
@@ -625,6 +736,8 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         const val ACTION_DECLINE = "com.callhelper.wifiphone.ACTION_DECLINE"
         const val ACTION_HANGUP = "com.callhelper.wifiphone.ACTION_HANGUP"
         const val ACTION_AUTO_LOGIN = "com.callhelper.wifiphone.ACTION_AUTO_LOGIN"
+        const val ACTION_DEBUG_CALL = "com.callhelper.wifiphone.ACTION_DEBUG_CALL"
+        const val ACTION_DEBUG_HANGUP = "com.callhelper.wifiphone.ACTION_DEBUG_HANGUP"
         const val ACTION_FCM_WAKEUP = "com.callhelper.wifiphone.ACTION_FCM_WAKEUP"
         const val EXTRA_WAKEUP_CALL_ID = "wakeup_call_id"
         const val EXTRA_WAKEUP_CALLER = "wakeup_caller"

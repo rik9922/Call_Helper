@@ -170,6 +170,18 @@ class MainActivity : ComponentActivity() {
             "answer" -> startForegroundService(Intent(this, CallForegroundService::class.java).apply {
                 action = CallForegroundService.ACTION_ANSWER
             })
+            "call" -> {
+                val target = intent.getStringExtra("target")?.trim().orEmpty()
+                if (target.isNotBlank()) {
+                    startForegroundService(Intent(this, CallForegroundService::class.java).apply {
+                        action = CallForegroundService.ACTION_DEBUG_CALL
+                        putExtra("target", target)
+                    })
+                }
+            }
+            "hangup" -> startForegroundService(Intent(this, CallForegroundService::class.java).apply {
+                action = CallForegroundService.ACTION_DEBUG_HANGUP
+            })
         }
         val dbgHost = intent?.getStringExtra("debug_ed25519_host")?.trim().orEmpty()
         val dbgAcct = intent?.getStringExtra("debug_ed25519_acct")?.trim().orEmpty()
