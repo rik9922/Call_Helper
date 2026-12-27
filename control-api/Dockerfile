@@ -12,6 +12,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 FROM base AS prod
 COPY pyproject.toml .
+COPY alembic.ini .
+COPY alembic ./alembic
 COPY app ./app
 RUN chown -R appuser:appgroup /app
 USER appuser
@@ -22,6 +24,8 @@ FROM base AS test
 COPY requirements-dev.txt .
 RUN pip install --no-cache-dir -r requirements-dev.txt
 COPY pyproject.toml .
+COPY alembic.ini .
+COPY alembic ./alembic
 COPY app ./app
 COPY tests ./tests
 RUN chown -R appuser:appgroup /app

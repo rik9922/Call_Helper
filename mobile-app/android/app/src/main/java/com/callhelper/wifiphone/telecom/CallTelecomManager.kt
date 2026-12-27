@@ -70,6 +70,41 @@ class CallTelecomManager(private val context: Context) {
         }
     }
 
+    fun registerOutgoingCall(
+        calleeDisplay: String,
+        calleeAddress: String,
+        onDisconnect: suspend () -> Unit,
+    ) {
+        scope.launch {
+            try {
+                val uri = Uri.parse("sip:${calleeAddress.ifBlank { "unknown" }}@callhelper.local")
+                val attrs = CallAttributesCompat(
+                    displayName = calleeDisplay,
+                    address = uri,
+                    direction = CallAttributesCompat.DIRECTION_OUTGOING,
+                    callType = CallAttributesCompat.CALL_TYPE_AUDIO_CALL,
+                    callCapabilities = CallAttributesCompat.SUPPORTS_SET_INACTIVE,
+                )
+                Log.i(TAG, "Adding outgoing call to Core-Telecom: $calleeDisplay ($uri)")
+                callsManager.addCall(
+                    callAttributes = attrs,
+                    onAnswer = { _ -> },
+                    onDisconnect = { cause ->
+                        Log.i(TAG, "Core-Telecom outgoing onDisconnect: $cause")
+                        onDisconnect()
+                    },
+                    onSetActive = { Log.i(TAG, "Core-Telecom outgoing onSetActive") },
+                    onSetInactive = { Log.i(TAG, "Core-Telecom outgoing onSetInactive") },
+                ) {
+                    activeCallScope = this
+                    Log.i(TAG, "Core-Telecom outgoing CallControlScope active: callId=${getCallId()}")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Core-Telecom outgoing addCall warning: ${e.message}")
+            }
+        }
+    }
+
     fun markActive() {
         scope.launch {
             try {

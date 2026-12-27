@@ -14,33 +14,47 @@ import type {
   VirtualNumber,
 } from "./types";
 
-const TOKEN_STORAGE_KEY = "callhelper_jwt";
-
+// Gate 4 (DEF-20): Session JWTs live strictly in HttpOnly; Secure; SameSite=Strict cookies
+// stamped server-side by src/proxy.ts (never stored in window.localStorage).
 export function getStoredToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return window.localStorage.getItem(TOKEN_STORAGE_KEY);
+  return null;
 }
 
-export function setStoredToken(token: string | null): void {
+export async function setSessionCookies(accessToken: string, refreshToken?: string | null): Promise<void> {
   if (typeof window === "undefined") return;
-  if (token) {
-    window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
-  } else {
-    window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+  const res = await fetch("/api/auth/session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ access_token: accessToken, refresh_token: refreshToken ?? undefined }),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to persist session cookie (HTTP ${res.status})`);
+  }
+}
+
+export async function clearSessionCookies(): Promise<void> {
+  if (typeof window === "undefined") return;
+  await fetch("/api/auth/session", { method: "DELETE", credentials: "same-origin" }).catch(() => {});
+}
+
+export function setStoredToken(_token: string | null): void {
+  if (typeof window === "undefined") return;
+  if (!_token) {
+    void clearSessionCookies();
   }
 }
 
 async function apiFetch<T>(path: string, options: RequestInit = {}, token?: string | null): Promise<T> {
-  const authToken = token !== undefined ? token : getStoredToken();
   const headers = new Headers(options.headers);
   if (!headers.has("Content-Type") && options.body) {
     headers.set("Content-Type", "application/json");
   }
-  if (authToken) {
-    headers.set("Authorization", `Bearer ${authToken}`);
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
   }
 
-  const res = await fetch(path, { ...options, headers, cache: "no-store" });
+  const res = await fetch(path, { ...options, headers, credentials: "same-origin", cache: "no-store" });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -60,7 +74,7 @@ export const api = {
   getTrunkStatus: () => apiFetch<TrunkStatus>("/api/v1/trunk/status"),
 
   login: (identifier: string, password: string) =>
-    apiFetch<{ access_token: string; subscriber: Subscriber }>(
+    apiFetch<{ access_token: string; refresh_token?: string; subscriber: Subscriber }>(
       "/api/v1/auth/login",
       { method: "POST", body: JSON.stringify({ identifier, password }) },
       null
@@ -74,7 +88,7 @@ export const api = {
     ed25519_public_key?: string;
     invite_code?: string;
   }) =>
-    apiFetch<{ access_token: string; subscriber: Subscriber }>(
+    apiFetch<{ access_token: string; refresh_token?: string; subscriber: Subscriber }>(
       "/api/v1/auth/register",
       { method: "POST", body: JSON.stringify(payload) },
       null
@@ -88,7 +102,7 @@ export const api = {
     ),
 
   ed25519Verify: (identifier: string, nonce: string, signature: string) =>
-    apiFetch<{ access_token: string; subscriber: Subscriber }>(
+    apiFetch<{ access_token: string; refresh_token?: string; subscriber: Subscriber }>(
       "/api/v1/auth/ed25519/verify",
       { method: "POST", body: JSON.stringify({ identifier, nonce, signature }) },
       null

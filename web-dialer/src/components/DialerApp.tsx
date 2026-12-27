@@ -9,7 +9,7 @@ import {
   Phone,
   PhoneCall,
 } from "lucide-react";
-import { api, getStoredToken, setStoredToken } from "@/lib/api";
+import { api, clearSessionCookies } from "@/lib/api";
 import type { SipCredentials, Subscriber, TrunkStatus, VirtualNumber } from "@/lib/types";
 import { useSipPhone } from "@/lib/useSipPhone";
 import { DialerView } from "./DialerView";
@@ -67,23 +67,18 @@ export function DialerApp() {
 
   useEffect(() => {
     let cancelled = false;
-    const token = getStoredToken();
-    if (!token) {
-      queueMicrotask(() => {
-        if (!cancelled) setHydrated(true);
-      });
-      return () => {
-        cancelled = true;
-      };
-    }
-    api
-      .me()
-      .then((sub) => {
-        if (!cancelled) return loadAccountData(sub);
+    fetch("/api/auth/session", { credentials: "same-origin", cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : { authenticated: false }))
+      .then((sess: { authenticated?: boolean }) => {
+        if (cancelled) return;
+        if (!sess.authenticated) return;
+        return api.me().then((sub) => {
+          if (!cancelled) return loadAccountData(sub);
+        });
       })
       .catch(() => {
         if (!cancelled) {
-          setStoredToken(null);
+          void clearSessionCookies();
           setSubscriber(null);
         }
       })
@@ -112,7 +107,7 @@ export function DialerApp() {
   );
 
   const handleSignOut = () => {
-    setStoredToken(null);
+    void clearSessionCookies();
     setSipCreds(null);
     setSubscriber(null);
     setNumbers([]);

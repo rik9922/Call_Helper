@@ -178,7 +178,10 @@ class CallForegroundService : Service(), SipWssClient.Listener {
             .putString("server_host", host.trim())
             .apply()
         apiClient.jwtToken?.let { jwt ->
-            SecureSessionStore.saveSession(this, host, sub.accountCode, authMethod, jwt)
+            SecureSessionStore.saveSession(this, host, sub.accountCode, authMethod, jwt, apiClient.refreshToken)
+        }
+        apiClient.onTokensRotated = { newJwt, newRt ->
+            SecureSessionStore.saveSession(this, host, sub.accountCode, authMethod, newJwt, newRt)
         }
         val (activeCli, nums) = apiClient.getNumbers()
         val creds = apiClient.getSipCredentials()
@@ -270,13 +273,17 @@ class CallForegroundService : Service(), SipWssClient.Listener {
                     ?: throw IllegalStateException("No saved session for FCM wakeup")
                 apiClient.setHost(session.serverHost)
                 apiClient.jwtToken = session.jwtToken
+                apiClient.refreshToken = session.refreshToken
+                apiClient.onTokensRotated = { newJwt, newRt ->
+                    SecureSessionStore.saveSession(this@CallForegroundService, session.serverHost, session.accountCode, session.authMethod, newJwt, newRt)
+                }
                 val creds = runCatching { apiClient.getSipCredentials() }.getOrElse {
                     if (session.authMethod == "ed25519") {
                         val nonce = apiClient.ed25519Challenge(session.accountCode)
                         val sig = KeystoreEd25519.signNonceBase64(this@CallForegroundService, nonce)
                         val sub = apiClient.ed25519Verify(session.accountCode, nonce, sig)
                         apiClient.jwtToken?.let { jwt ->
-                            SecureSessionStore.saveSession(this@CallForegroundService, session.serverHost, sub.accountCode, "ed25519", jwt)
+                            SecureSessionStore.saveSession(this@CallForegroundService, session.serverHost, sub.accountCode, "ed25519", jwt, apiClient.refreshToken)
                         }
                         apiClient.getSipCredentials()
                     } else {
@@ -330,6 +337,11 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         val client = sipClient ?: return
         val cli = _uiState.value.activeCli
         _uiState.update { it.copy(callPhase = CallPhase.OUTGOING, remoteParty = target, lastEvent = "Dialing $target…") }
+        telecom.registerOutgoingCall(
+            calleeDisplay = target,
+            calleeAddress = target,
+            onDisconnect = { hangupCall() },
+        )
         wifiLock?.acquire()
         serviceScope.launch {
             try {

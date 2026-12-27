@@ -31,6 +31,6 @@ This repository is a **₹0 local R&D project** on macOS Apple Silicon researchi
 - `infra/` — Docker Compose stack, Kamailio, Asterisk, Coturn configs, and local `mkcert` TLS certs (`infra/certs/`).
 - `control-api/` — FastAPI backend for SIM-less auth, multi-number pools, Private ENUM, and CDRs.
 - `web-dialer/` — Next.js + React + Tailwind + SIP.js WebRTC client.
-- `mobile-app/` — React Native client + native lock-screen calling module.
+- `mobile-app/` — Native Kotlin + Jetpack Compose Android client (`androidx.core:core-telecom`, WebRTC Opus, Tink Ed25519).
 - `docs/research/` — R&D findings, packet capture notes, RFC digests, cost & regulatory analysis.
 - `.agents/rules/` & `.agents/skills/` — Workspace-specific agent rules and procedural runbooks.

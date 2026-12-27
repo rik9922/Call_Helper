@@ -16,12 +16,13 @@ data class SavedSession(
     val accountCode: String,
     val authMethod: String,
     val jwtToken: String,
+    val refreshToken: String? = null,
 )
 
 /**
- * Stores Call_Helper session metadata & AES-256-GCM wrapped JWT (via AndroidKeyStore)
- * so an incoming FCM data-only wake-up can restore auth and reconnect SIP/WSS cleanly
- * in Deep Doze without storing plaintext bearer tokens on disk.
+ * Stores Call_Helper session metadata & AES-256-GCM wrapped JWT + refresh token
+ * (via AndroidKeyStore) so an incoming FCM data-only wake-up can restore and
+ * silently refresh auth in Deep Doze (DEF-21) without plaintext tokens on disk.
  */
 object SecureSessionStore {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -34,6 +35,8 @@ object SecureSessionStore {
     private const val KEY_AUTH_METHOD = "auth_method"
     private const val KEY_JWT_WRAPPED = "jwt_wrapped_b64"
     private const val KEY_JWT_IV = "jwt_iv_b64"
+    private const val KEY_REFRESH_WRAPPED = "refresh_wrapped_b64"
+    private const val KEY_REFRESH_IV = "refresh_iv_b64"
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_FCM_TOKEN = "fcm_token"
 
@@ -53,6 +56,21 @@ object SecureSessionStore {
             .build()
         kg.init(spec)
         return kg.generateKey()
+    }
+
+    private fun encryptString(value: String): Pair<String, String> {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, ensureWrapKey())
+        val wrapped = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(wrapped, Base64.NO_WRAP) to Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+    }
+
+    private fun decryptString(wrappedB64: String, ivB64: String): String {
+        val wrapped = Base64.decode(wrappedB64, Base64.NO_WRAP)
+        val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, ensureWrapKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+        return String(cipher.doFinal(wrapped), Charsets.UTF_8)
     }
 
     fun getOrCreateDeviceId(context: Context): String {
@@ -77,18 +95,27 @@ object SecureSessionStore {
             .getString(KEY_FCM_TOKEN, null)
             ?.takeIf { it.isNotBlank() }
 
-    fun saveSession(context: Context, host: String, accountCode: String, authMethod: String, jwt: String) {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, ensureWrapKey())
-        val wrapped = cipher.doFinal(jwt.toByteArray(Charsets.UTF_8))
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    fun saveSession(
+        context: Context,
+        host: String,
+        accountCode: String,
+        authMethod: String,
+        jwt: String,
+        refreshToken: String? = null,
+    ) {
+        val (jwtW, jwtIv) = encryptString(jwt)
+        val editor = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_HOST, host.trim())
             .putString(KEY_ACCOUNT, accountCode.trim())
             .putString(KEY_AUTH_METHOD, authMethod)
-            .putString(KEY_JWT_WRAPPED, Base64.encodeToString(wrapped, Base64.NO_WRAP))
-            .putString(KEY_JWT_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
-            .apply()
+            .putString(KEY_JWT_WRAPPED, jwtW)
+            .putString(KEY_JWT_IV, jwtIv)
+        if (!refreshToken.isNullOrBlank()) {
+            val (rtW, rtIv) = encryptString(refreshToken)
+            editor.putString(KEY_REFRESH_WRAPPED, rtW).putString(KEY_REFRESH_IV, rtIv)
+        }
+        editor.apply()
     }
 
     fun loadSession(context: Context): SavedSession? {
@@ -98,13 +125,12 @@ object SecureSessionStore {
         val authMethod = prefs.getString(KEY_AUTH_METHOD, "password").orEmpty()
         val wrappedB64 = prefs.getString(KEY_JWT_WRAPPED, null) ?: return null
         val ivB64 = prefs.getString(KEY_JWT_IV, null) ?: return null
+        val rtW = prefs.getString(KEY_REFRESH_WRAPPED, null)
+        val rtIv = prefs.getString(KEY_REFRESH_IV, null)
         return runCatching {
-            val wrapped = Base64.decode(wrappedB64, Base64.NO_WRAP)
-            val iv = Base64.decode(ivB64, Base64.NO_WRAP)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, ensureWrapKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            val jwt = String(cipher.doFinal(wrapped), Charsets.UTF_8)
-            SavedSession(host, acct, authMethod, jwt)
+            val jwt = decryptString(wrappedB64, ivB64)
+            val rt = if (!rtW.isNullOrBlank() && !rtIv.isNullOrBlank()) runCatching { decryptString(rtW, rtIv) }.getOrNull() else null
+            SavedSession(host, acct, authMethod, jwt, rt)
         }.getOrNull()
     }
 
@@ -113,6 +139,8 @@ object SecureSessionStore {
             .edit()
             .remove(KEY_JWT_WRAPPED)
             .remove(KEY_JWT_IV)
+            .remove(KEY_REFRESH_WRAPPED)
+            .remove(KEY_REFRESH_IV)
             .remove(KEY_ACCOUNT)
             .remove(KEY_AUTH_METHOD)
             .apply()

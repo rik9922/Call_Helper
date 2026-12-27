@@ -18,6 +18,9 @@ class Settings:
         self.jwt_secret: str = os.environ["JWT_SECRET"]
         self.jwt_algorithm: str = "HS256"
         self.jwt_expire_minutes: int = int(os.environ.get("JWT_EXPIRE_MINUTES", "60"))
+        self.refresh_token_expire_days: int = max(1, int(os.environ.get("REFRESH_TOKEN_EXPIRE_DAYS", "30") or "30"))
+        self.stale_routed_reaper_minutes: int = max(1, int(os.environ.get("STALE_ROUTED_REAPER_MINUTES", "10") or "10"))
+        self.redis_url: str = os.environ.get("REDIS_URL", "").strip()
         self.challenge_ttl_seconds: int = int(os.environ.get("CHALLENGE_TTL_SECONDS", "120"))
         self.internal_api_token: str = os.environ.get("INTERNAL_API_TOKEN", "").strip()
         self.enable_docs: bool = os.environ.get("CONTROL_API_ENABLE_DOCS", "false").strip().lower() in (

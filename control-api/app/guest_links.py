@@ -16,38 +16,15 @@ from fastapi import HTTPException
 from psycopg import Connection
 
 from app.config import get_settings
-from app.security import compute_sip_md5_cred, derive_sip_password
+from app.security import RequestRateLimiter, compute_sip_md5_cred, derive_sip_password
 
 
-class SlidingWindowRateLimiter:
-    """In-memory per-IP sliding-window rate limiter for unauthenticated guest endpoints."""
-
-    def __init__(self, max_requests: int = 30, window_seconds: int = 60) -> None:
-        self.max_requests = max_requests
-        self.window_seconds = window_seconds
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
-        self._lock = threading.Lock()
-
-    def check(self, client_key: str) -> None:
-        now = time.monotonic()
-        cutoff = now - self.window_seconds
-        with self._lock:
-            dq = self._hits[client_key]
-            while dq and dq[0] < cutoff:
-                dq.popleft()
-            if len(dq) >= self.max_requests:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Too many requests for guest call links. Please wait and retry.",
-                )
-            dq.append(now)
-
-    def reset(self) -> None:
-        with self._lock:
-            self._hits.clear()
-
-
-guest_rate_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=60)
+guest_rate_limiter = RequestRateLimiter(
+    max_requests=60,
+    window_seconds=60,
+    detail="Too many requests for guest call links. Please wait and retry.",
+    namespace="guest",
+)
 
 
 def _delete_realtime_guest(conn: Connection, guest_sip_user: str) -> None:

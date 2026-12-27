@@ -28,10 +28,23 @@ def get_pstn_allowlist() -> set[str]:
     return items
 
 
-def get_daily_real_pstn_used_seconds(conn: Connection) -> int:
-    row = conn.execute(
+def get_daily_real_pstn_used_seconds(conn: Connection, *, include_reserved: bool = False, default_reserve_sec: int = 180) -> int:
+    expr = (
         """
-        SELECT COALESCE(SUM(billsec), 0)::int AS used_sec
+        COALESCE(SUM(
+            CASE
+                WHEN disposition = 'ROUTED' THEN COALESCE((metadata->>'reserved_seconds')::int, %s)
+                ELSE billsec
+            END
+        ), 0)::int AS used_sec
+        """
+        if include_reserved
+        else "COALESCE(SUM(billsec), 0)::int AS used_sec"
+    )
+    params: tuple[Any, ...] = (default_reserve_sec,) if include_reserved else ()
+    row = conn.execute(
+        f"""
+        SELECT {expr}
         FROM call_detail_records
         WHERE (
             COALESCE(final_route, route_decision) = 'ROUTE_REAL_PSTN'
@@ -41,9 +54,27 @@ def get_daily_real_pstn_used_seconds(conn: Connection) -> int:
             )
         )
           AND started_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-        """
+        """,
+        params,
     ).fetchone()
     return int(row["used_sec"]) if row else 0
+
+
+def reap_stale_routed_cdrs(conn: Connection, older_than_minutes: int = 10) -> int:
+    """Reconcile orphaned ROUTED CDRs left behind by process restarts to FAILED."""
+    rows = conn.execute(
+        """
+        UPDATE call_detail_records
+        SET disposition = 'FAILED',
+            ended_at = NOW(),
+            metadata = metadata || '{"reaped_stale_routed": true}'::jsonb
+        WHERE disposition = 'ROUTED'
+          AND started_at < NOW() - make_interval(mins => %s)
+        RETURNING id
+        """,
+        (older_than_minutes,),
+    ).fetchall()
+    return len(rows)
 
 
 def _log_blocked_pstn_cdr(
@@ -352,11 +383,19 @@ def resolve_route(
                     }
                 return result_blocked
 
-            used_sec = get_daily_real_pstn_used_seconds(conn)
+            # Gate 4 (DEF-03): Serialize real PSTN budget check + reservation using advisory lock
+            # and count in-flight ROUTED reservations so concurrent bursts can never overspend.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('callhelper_pstn_daily_budget'))")
+            max_call_sec = settings.pstn_max_call_seconds
+            used_sec = get_daily_real_pstn_used_seconds(
+                conn,
+                include_reserved=True,
+                default_reserve_sec=max_call_sec,
+            )
             budget_sec = settings.pstn_daily_budget_minutes * 60
-            if used_sec >= budget_sec:
+            if used_sec + max_call_sec > budget_sec:
                 block_msg = (
-                    f"Daily PSTN budget exceeded ({used_sec}s used / {budget_sec}s limit)"
+                    f"Daily PSTN budget exceeded ({used_sec}s committed + {max_call_sec}s reserve > {budget_sec}s limit)"
                 )
                 cdr_blocked_id = None
                 if log_cdr:
@@ -438,6 +477,14 @@ def resolve_route(
             (resolved_cli,),
         )
         initial_est = cost_per_min if decision == "ROUTE_MOCK_CARRIER" else Decimal("0.0000")
+        cdr_meta: dict[str, Any] = {
+            "owner_type": owner_type,
+            "reason": reason,
+            "fallback_number": fallback_number or None,
+            "reachability": reachability,
+        }
+        if decision == "ROUTE_REAL_PSTN":
+            cdr_meta["reserved_seconds"] = settings.pstn_max_call_seconds
         cdr = conn.execute(
             """
             INSERT INTO call_detail_records (
@@ -460,14 +507,7 @@ def resolve_route(
                 sip_target,
                 cost_per_min,
                 initial_est,
-                Jsonb(
-                    {
-                        "owner_type": owner_type,
-                        "reason": reason,
-                        "fallback_number": fallback_number or None,
-                        "reachability": reachability,
-                    }
-                ),
+                Jsonb(cdr_meta),
             ),
         ).fetchone()
         cdr_id = int(cdr["id"])

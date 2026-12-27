@@ -5,12 +5,9 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
-import java.security.KeyFactory
-import java.security.KeyPairGenerator
+import com.google.crypto.tink.subtle.Ed25519Sign
 import java.security.KeyStore
 import java.security.MessageDigest
-import java.security.Signature
-import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Arrays
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -18,11 +15,13 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Real Ed25519 identity keypair generator & signer for SIM-less auth (zero SMS OTP).
+ * Real RFC 8032 Ed25519 identity keypair generator & signer for SIM-less auth (zero SMS OTP).
  *
- * - Generates a real Ed25519 keypair via JCA (native in Android 14 / API 34 Conscrypt).
- * - Encrypts (wraps) the PKCS#8 Ed25519 private key at rest using an AndroidKeyStore
- *   AES-256-GCM master key (never stored in plaintext).
+ * - Gate 4 (DEF-08): Uses Google Tink `Ed25519Sign` (Apache 2.0) so Ed25519 works identically
+ *   across all supported Android versions (minSdk=26 through API 36), avoiding the API 33+
+ *   Conscrypt-only JCA limitation.
+ * - Wraps the raw 32-byte Ed25519 private seed at rest using an AndroidKeyStore AES-256-GCM
+ *   master key (available since API 23) and zeroes plaintext bytes immediately.
  * - Computes the real SHA-256 fingerprint of the raw 32-byte Ed25519 public key.
  */
 object KeystoreEd25519 {
@@ -33,12 +32,9 @@ object KeystoreEd25519 {
     private const val KEY_PUB_RAW_B64 = "ed25519_pub_raw_b64"
     private const val KEY_PRIV_WRAPPED_B64 = "ed25519_priv_wrapped_b64"
     private const val KEY_PRIV_IV_B64 = "ed25519_priv_iv_b64"
+    private const val KEY_FORMAT = "ed25519_key_format"
+    private const val FORMAT_TINK_SEED32 = "tink_seed32_v1"
     private const val GCM_TAG_BITS = 128
-
-    // RFC 8410 SubjectPublicKeyInfo prefix for raw 32-byte Ed25519 public key (12 bytes)
-    private val ED25519_SPKI_PREFIX = byteArrayOf(
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
-    )
 
     private fun ensureWrapKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -58,47 +54,46 @@ object KeystoreEd25519 {
         return kg.generateKey()
     }
 
-    private fun extractRawPublicKey(spkiBytes: ByteArray): ByteArray {
-        require(spkiBytes.size == 44) { "Unexpected Ed25519 SPKI length: ${spkiBytes.size}" }
-        val prefix = spkiBytes.copyOfRange(0, 12)
-        require(prefix.contentEquals(ED25519_SPKI_PREFIX)) { "Unexpected Ed25519 SPKI prefix" }
-        return spkiBytes.copyOfRange(12, 44)
-    }
-
     @Synchronized
     fun ensureKeyPair(context: Context): ByteArray {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existingPub = prefs.getString(KEY_PUB_RAW_B64, null)
         val existingPriv = prefs.getString(KEY_PRIV_WRAPPED_B64, null)
         val existingIv = prefs.getString(KEY_PRIV_IV_B64, null)
-        if (!existingPub.isNullOrBlank() && !existingPriv.isNullOrBlank() && !existingIv.isNullOrBlank()) {
+        val existingFmt = prefs.getString(KEY_FORMAT, null)
+        if (
+            existingFmt == FORMAT_TINK_SEED32 &&
+            !existingPub.isNullOrBlank() &&
+            !existingPriv.isNullOrBlank() &&
+            !existingIv.isNullOrBlank()
+        ) {
             val raw = Base64.decode(existingPub, Base64.NO_WRAP)
             if (raw.size == 32) return raw
         }
 
-        val kpg = KeyPairGenerator.getInstance("Ed25519")
-        val kp = kpg.generateKeyPair()
-        val rawPub = extractRawPublicKey(kp.public.encoded)
-        val pkcs8Priv = kp.private.encoded
+        val kp = Ed25519Sign.KeyPair.newKeyPair()
+        val rawPub = kp.publicKey.copyOf()
+        val seedPriv = kp.privateKey.copyOf()
 
         val wrapKey = ensureWrapKey()
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, wrapKey)
         val iv = cipher.iv
         val wrappedPriv = try {
-            cipher.doFinal(pkcs8Priv)
+            cipher.doFinal(seedPriv)
         } finally {
-            Arrays.fill(pkcs8Priv, 0.toByte())
+            Arrays.fill(seedPriv, 0.toByte())
         }
 
         prefs.edit()
             .putString(KEY_PUB_RAW_B64, Base64.encodeToString(rawPub, Base64.NO_WRAP))
             .putString(KEY_PRIV_WRAPPED_B64, Base64.encodeToString(wrappedPriv, Base64.NO_WRAP))
             .putString(KEY_PRIV_IV_B64, Base64.encodeToString(iv, Base64.NO_WRAP))
+            .putString(KEY_FORMAT, FORMAT_TINK_SEED32)
             .apply()
 
         val fp = formatSha256(rawPub)
-        Log.i(TAG, "Generated real Ed25519 keypair wrapped with AndroidKeyStore AES-256-GCM; sha256=$fp")
+        Log.i(TAG, "Generated Tink Ed25519 keypair (API 26+ safe) wrapped with AndroidKeyStore AES-256-GCM; sha256=$fp")
         return rawPub
     }
 
@@ -116,16 +111,14 @@ object KeystoreEd25519 {
         val wrapKey = ensureWrapKey()
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(GCM_TAG_BITS, iv))
-        val pkcs8 = cipher.doFinal(wrapped)
+        val seed = cipher.doFinal(wrapped)
         try {
-            val privKey = KeyFactory.getInstance("Ed25519").generatePrivate(PKCS8EncodedKeySpec(pkcs8))
-            val signer = Signature.getInstance("Ed25519")
-            signer.initSign(privKey)
-            signer.update(nonce.toByteArray(Charsets.UTF_8))
-            val sig = signer.sign()
+            require(seed.size == 32) { "Unexpected Ed25519 seed length: ${seed.size}" }
+            val signer = Ed25519Sign(seed)
+            val sig = signer.sign(nonce.toByteArray(Charsets.UTF_8))
             return Base64.encodeToString(sig, Base64.NO_WRAP)
         } finally {
-            Arrays.fill(pkcs8, 0.toByte())
+            Arrays.fill(seed, 0.toByte())
         }
     }
 

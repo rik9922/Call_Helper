@@ -2,14 +2,13 @@
 
 import { useState } from "react";
 import { KeyRound, PhoneCall, ShieldCheck } from "lucide-react";
-import { api, setStoredToken } from "@/lib/api";
+import { api, setSessionCookies } from "@/lib/api";
+import { loadEd25519PrivateKey, saveEd25519PrivateKey } from "@/lib/ed25519Store";
 import type { Subscriber } from "@/lib/types";
 
 interface LoginScreenProps {
   onAuthenticated: (subscriber: Subscriber) => void;
 }
-
-const ED25519_STORAGE_PREFIX = "callhelper_ed25519_pkcs8_";
 
 function bytesToBase64(bytes: ArrayBuffer | Uint8Array): string {
   const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -52,7 +51,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
   const handlePasswordSubmit = async () => {
     if (mode === "login") {
       const res = await api.login(identifier.trim(), password);
-      setStoredToken(res.access_token);
+      await setSessionCookies(res.access_token, res.refresh_token);
       onAuthenticated(res.subscriber);
     } else {
       const res = await api.register({
@@ -62,7 +61,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
         password,
         invite_code: inviteCode.trim() || undefined,
       });
-      setStoredToken(res.access_token);
+      await setSessionCookies(res.access_token, res.refresh_token);
       onAuthenticated(res.subscriber);
     }
   };
@@ -73,17 +72,15 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
     if (!acct) throw new Error("Enter an account ID.");
 
     if (mode === "register") {
-      setStatusNote("Generating Ed25519 keypair in browser…");
+      setStatusNote("Generating non-extractable Ed25519 keypair in IndexedDB…");
       const keyPair = (await window.crypto.subtle.generateKey(
         { name: "Ed25519" },
-        true,
+        false,
         ["sign", "verify"]
       )) as CryptoKeyPair;
 
       const rawPub = await window.crypto.subtle.exportKey("raw", keyPair.publicKey);
-      const pkcs8Priv = await window.crypto.subtle.exportKey("pkcs8", keyPair.privateKey);
       const pubB64 = bytesToBase64(rawPub);
-      const privB64 = bytesToBase64(pkcs8Priv);
 
       const res = await api.register({
         account_code: acct,
@@ -92,25 +89,28 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
         ed25519_public_key: pubB64,
         invite_code: inviteCode.trim() || undefined,
       });
-      window.localStorage.setItem(`${ED25519_STORAGE_PREFIX}${acct}`, privB64);
-      setStoredToken(res.access_token);
+      await saveEd25519PrivateKey(acct, keyPair.privateKey);
+      await setSessionCookies(res.access_token, res.refresh_token);
       onAuthenticated(res.subscriber);
     } else {
-      const storedPriv =
-        privateKeyInput.trim() || window.localStorage.getItem(`${ED25519_STORAGE_PREFIX}${acct}`) || "";
-      if (!storedPriv) {
+      let privKey: CryptoKey | null = null;
+      if (privateKeyInput.trim()) {
+        privKey = await window.crypto.subtle.importKey(
+          "pkcs8",
+          base64ToBytes(privateKeyInput.trim()),
+          { name: "Ed25519" },
+          false,
+          ["sign"]
+        );
+      } else {
+        privKey = await loadEd25519PrivateKey(acct);
+      }
+      if (!privKey) {
         throw new Error(`No Ed25519 private key found for '${acct}'. Paste your PKCS8 key or create an Ed25519 account first.`);
       }
       setStatusNote("Requesting one-time challenge nonce…");
       const { nonce } = await api.ed25519Challenge(acct);
 
-      const privKey = await window.crypto.subtle.importKey(
-        "pkcs8",
-        base64ToBytes(storedPriv),
-        { name: "Ed25519" },
-        false,
-        ["sign"]
-      );
       const sigBuf = await window.crypto.subtle.sign(
         { name: "Ed25519" },
         privKey,
@@ -118,7 +118,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
       );
       setStatusNote("Verifying signature…");
       const res = await api.ed25519Verify(acct, nonce, bytesToBase64(sigBuf));
-      setStoredToken(res.access_token);
+      await setSessionCookies(res.access_token, res.refresh_token);
       onAuthenticated(res.subscriber);
     }
   };

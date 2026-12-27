@@ -26,6 +26,12 @@ class ControlApiClient(private var serverHost: String) {
     @Volatile
     var jwtToken: String? = null
 
+    @Volatile
+    var refreshToken: String? = null
+
+    @Volatile
+    var onTokensRotated: ((String, String?) -> Unit)? = null
+
     fun setHost(host: String) {
         serverHost = host.trim()
     }
@@ -36,6 +42,32 @@ class ControlApiClient(private var serverHost: String) {
         val b = Request.Builder().url("${baseUrl()}$path")
         jwtToken?.let { b.header("Authorization", "Bearer $it") }
         return b
+    }
+
+    fun refreshSessionIfPossible(): Boolean {
+        val rt = refreshToken?.takeIf { it.isNotBlank() } ?: return false
+        val body = JSONObject().put("refresh_token", rt).toString().toRequestBody(jsonType)
+        return runCatching {
+            http.newCall(Request.Builder().url("${baseUrl()}/api/v1/auth/refresh").post(body).build()).execute().use { resp ->
+                if (!resp.isSuccessful) return false
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                val newJwt = obj.getString("access_token")
+                val newRt = obj.optString("refresh_token").takeIf { it.isNotBlank() }
+                jwtToken = newJwt
+                refreshToken = newRt ?: refreshToken
+                onTokensRotated?.invoke(newJwt, refreshToken)
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun executeWithRefresh(requestFn: () -> Request): okhttp3.Response {
+        val resp = http.newCall(requestFn()).execute()
+        if (resp.code == 401 && refreshSessionIfPossible()) {
+            resp.close()
+            return http.newCall(requestFn()).execute()
+        }
+        return resp
     }
 
     fun login(identifier: String, password: String): SubscriberInfo {
@@ -49,6 +81,7 @@ class ControlApiClient(private var serverHost: String) {
             if (!resp.isSuccessful) throw IllegalStateException("Login failed (${resp.code}): $raw")
             val obj = JSONObject(raw)
             jwtToken = obj.getString("access_token")
+            refreshToken = obj.optString("refresh_token").takeIf { it.isNotBlank() }
             val s = obj.getJSONObject("subscriber")
             return SubscriberInfo(
                 id = s.getString("id"),
@@ -79,6 +112,7 @@ class ControlApiClient(private var serverHost: String) {
             if (!resp.isSuccessful) throw IllegalStateException("Ed25519 register failed (${resp.code}): $raw")
             val obj = JSONObject(raw)
             jwtToken = obj.getString("access_token")
+            refreshToken = obj.optString("refresh_token").takeIf { it.isNotBlank() }
             val s = obj.getJSONObject("subscriber")
             return SubscriberInfo(
                 id = s.getString("id"),
@@ -113,6 +147,7 @@ class ControlApiClient(private var serverHost: String) {
             if (!resp.isSuccessful) throw IllegalStateException("Ed25519 verify failed (${resp.code}): $raw")
             val obj = JSONObject(raw)
             jwtToken = obj.getString("access_token")
+            refreshToken = obj.optString("refresh_token").takeIf { it.isNotBlank() }
             val s = obj.getJSONObject("subscriber")
             return SubscriberInfo(
                 id = s.getString("id"),
@@ -124,7 +159,7 @@ class ControlApiClient(private var serverHost: String) {
     }
 
     fun getNumbers(): Pair<String, List<VirtualNumberItem>> {
-        http.newCall(reqBuilder("/api/v1/numbers").get().build()).execute().use { resp ->
+        executeWithRefresh { reqBuilder("/api/v1/numbers").get().build() }.use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw IllegalStateException("Numbers failed (${resp.code}): $raw")
             val obj = JSONObject(raw)
@@ -175,7 +210,7 @@ class ControlApiClient(private var serverHost: String) {
 
     fun getSipCredentials(): SipCredentials {
         val hEnc = URLEncoder.encode(serverHost, "UTF-8")
-        http.newCall(reqBuilder("/api/v1/auth/sip-credentials?host=$hEnc").get().build()).execute().use { resp ->
+        executeWithRefresh { reqBuilder("/api/v1/auth/sip-credentials?host=$hEnc").get().build() }.use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw IllegalStateException("SIP creds failed (${resp.code}): $raw")
             val obj = JSONObject(raw)

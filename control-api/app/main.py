@@ -38,6 +38,7 @@ from app.router_logic import (
     complete_cdr,
     get_daily_real_pstn_used_seconds,
     get_pstn_allowlist,
+    reap_stale_routed_cdrs,
     record_failover,
     resolve_route,
 )
@@ -163,10 +164,33 @@ async def _guest_reaper_loop() -> None:
             pass
 
 
+def _issue_refresh_token(conn: Connection, subscriber_id: Any, device_key: str = "default") -> str:
+    """Create a cryptographically random refresh token stored SHA-256 hashed in Postgres."""
+    settings = get_settings()
+    raw = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    expires_at = datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_expire_days)
+    conn.execute(
+        """
+        INSERT INTO refresh_tokens (subscriber_id, device_key, token_hash, expires_at)
+        VALUES (%s, %s, %s, %s)
+        """,
+        (subscriber_id, device_key[:128] or "default", token_hash, expires_at),
+    )
+    return raw
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_pool()
     _seed_lab_passwords()
+    try:
+        pool = init_pool()
+        with pool.connection() as conn:
+            with conn.transaction():
+                reap_stale_routed_cdrs(conn, get_settings().stale_routed_reaper_minutes)
+    except Exception:
+        pass
     reaper = asyncio.create_task(_guest_reaper_loop())
     try:
         yield
@@ -223,6 +247,22 @@ class Ed25519VerifyRequest(BaseModel):
     identifier: str
     nonce: str
     signature: str = Field(..., description="Base64 Ed25519 signature over UTF-8 nonce string")
+    device_key: str | None = Field(default=None, max_length=128)
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str = Field(..., min_length=16, max_length=256)
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str | None = Field(default=None, max_length=256)
+
+
+class DeviceRegisterRequest(BaseModel):
+    device_key: str = Field(..., min_length=1, max_length=128)
+    ed25519_pubkey_b64: str | None = Field(default=None)
+    device_label: str | None = Field(default=None, max_length=120)
+    platform: Literal["android", "web", "ios", "desktop"] = "android"
 
 
 class ClaimNumberRequest(BaseModel):
@@ -445,8 +485,11 @@ def register(payload: RegisterRequest, request: Request, conn: Connection = Depe
         raise HTTPException(status_code=409, detail="account_code, email, or ed25519_public_key already exists") from exc
 
     token = create_access_token(sub)
+    with conn.transaction():
+        refresh = _issue_refresh_token(conn, sub["id"])
     return {
         "access_token": token,
+        "refresh_token": refresh,
         "token_type": "bearer",
         "subscriber": _serialize_subscriber(sub),
     }
@@ -468,8 +511,11 @@ def login(payload: LoginRequest, request: Request, conn: Connection = Depends(ge
 
     login_failure_limiter.clear(acct_key)
     token = create_access_token(sub)
+    with conn.transaction():
+        refresh = _issue_refresh_token(conn, sub["id"])
     return {
         "access_token": token,
+        "refresh_token": refresh,
         "token_type": "bearer",
         "subscriber": _serialize_subscriber(sub),
     }
@@ -533,14 +579,131 @@ def ed25519_verify(payload: Ed25519VerifyRequest, request: Request, conn: Connec
             raise HTTPException(status_code=401, detail="Invalid Ed25519 signature")
 
         conn.execute("UPDATE auth_challenges SET used_at = NOW() WHERE id = %s", (chal["id"],))
+        refresh = _issue_refresh_token(conn, sub["id"], payload.device_key or "ed25519")
 
     login_failure_limiter.clear(acct_key)
     token = create_access_token(sub)
     return {
         "access_token": token,
+        "refresh_token": refresh,
         "token_type": "bearer",
         "subscriber": _serialize_subscriber(sub),
     }
+
+
+@app.post("/api/v1/auth/refresh")
+def refresh_auth_token(payload: RefreshTokenRequest, request: Request, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    """Rotate a valid device-bound refresh token and return a fresh short-TTL access JWT (DEF-21)."""
+    auth_ip_limiter.check(f"refresh:{_client_ip(request)}")
+    token_hash = hashlib.sha256(payload.refresh_token.encode("utf-8")).hexdigest()
+    with conn.transaction():
+        row = conn.execute(
+            """
+            SELECT rt.id, rt.subscriber_id, rt.device_key, rt.expires_at, rt.revoked_at,
+                   s.id AS sub_id, s.account_code, s.display_name, s.email, s.sip_username,
+                   s.sip_realm, s.auth_method, s.ed25519_public_key, s.is_active
+            FROM refresh_tokens rt
+            JOIN subscribers s ON s.id = rt.subscriber_id
+            WHERE rt.token_hash = %s
+            FOR UPDATE OF rt
+            """,
+            (token_hash,),
+        ).fetchone()
+        if row is None or row["revoked_at"] is not None or not row["is_active"]:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked refresh token")
+        if row["expires_at"] < datetime.now(timezone.utc):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token expired")
+        conn.execute("UPDATE refresh_tokens SET revoked_at = NOW() WHERE id = %s", (row["id"],))
+        new_refresh = _issue_refresh_token(conn, row["subscriber_id"], row["device_key"])
+        sub = {
+            "id": row["sub_id"],
+            "account_code": row["account_code"],
+            "display_name": row["display_name"],
+            "email": row["email"],
+            "sip_username": row["sip_username"],
+            "sip_realm": row["sip_realm"],
+            "auth_method": row["auth_method"],
+            "ed25519_public_key": row["ed25519_public_key"],
+            "is_active": row["is_active"],
+        }
+    return {
+        "access_token": create_access_token(sub),
+        "refresh_token": new_refresh,
+        "token_type": "bearer",
+        "subscriber": _serialize_subscriber(sub),
+    }
+
+
+@app.post("/api/v1/auth/logout")
+def logout(payload: LogoutRequest, conn: Connection = Depends(get_conn)) -> dict[str, bool]:
+    if payload.refresh_token:
+        token_hash = hashlib.sha256(payload.refresh_token.encode("utf-8")).hexdigest()
+        conn.execute("UPDATE refresh_tokens SET revoked_at = NOW() WHERE token_hash = %s AND revoked_at IS NULL", (token_hash,))
+    return {"ok": True}
+
+
+@app.get("/api/v1/devices")
+def list_devices(
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT id, device_key, ed25519_pubkey_b64, device_label, platform, revoked_at, created_at
+        FROM devices
+        WHERE subscriber_id = %s AND revoked_at IS NULL
+        ORDER BY created_at DESC
+        """,
+        (sub["id"],),
+    ).fetchall()
+    return [{**r, "id": str(r["id"])} for r in rows]
+
+
+@app.post("/api/v1/devices", status_code=status.HTTP_201_CREATED)
+def register_device(
+    payload: DeviceRegisterRequest,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    pub_key = normalize_ed25519_public_key(payload.ed25519_pubkey_b64) if payload.ed25519_pubkey_b64 else None
+    row = conn.execute(
+        """
+        INSERT INTO devices (subscriber_id, device_key, ed25519_pubkey_b64, device_label, platform, revoked_at)
+        VALUES (%s, %s, %s, %s, %s, NULL)
+        ON CONFLICT (subscriber_id, device_key) DO UPDATE
+            SET ed25519_pubkey_b64 = COALESCE(EXCLUDED.ed25519_pubkey_b64, devices.ed25519_pubkey_b64),
+                device_label = COALESCE(EXCLUDED.device_label, devices.device_label),
+                platform = EXCLUDED.platform,
+                revoked_at = NULL
+        RETURNING id, device_key, ed25519_pubkey_b64, device_label, platform, revoked_at, created_at
+        """,
+        (sub["id"], payload.device_key, pub_key, payload.device_label, payload.platform),
+    ).fetchone()
+    return {**row, "id": str(row["id"])}
+
+
+@app.delete("/api/v1/devices/{device_id}")
+def revoke_device(
+    device_id: UUID,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    row = conn.execute(
+        """
+        UPDATE devices
+        SET revoked_at = NOW()
+        WHERE id = %s AND subscriber_id = %s AND revoked_at IS NULL
+        RETURNING id, device_key
+        """,
+        (device_id, sub["id"]),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    conn.execute(
+        "UPDATE refresh_tokens SET revoked_at = NOW() WHERE subscriber_id = %s AND device_key = %s AND revoked_at IS NULL",
+        (sub["id"], row["device_key"]),
+    )
+    return {"revoked": True, "id": str(row["id"]), "device_key": row["device_key"]}
 
 
 @app.get("/api/v1/auth/me")
@@ -810,9 +973,10 @@ def release_number(
 
 @app.get("/api/v1/numbers/pool")
 def get_pool_status(
-    _sub: dict[str, Any] = Depends(get_current_subscriber),
+    actor: dict[str, Any] | None = Depends(require_user_or_internal),
     conn: Connection = Depends(get_conn),
 ) -> dict[str, Any]:
+    """Return pool counts + strictly scoped rows (DEF-01: zero cross-account data exposure)."""
     counts = conn.execute(
         """
         SELECT pool_status, COUNT(*)::int AS count
@@ -820,15 +984,32 @@ def get_pool_status(
         GROUP BY pool_status
         """
     ).fetchall()
-    rows = conn.execute(
-        """
-        SELECT vn.id, vn.number_e164, vn.number_type, vn.pool_status,
-               vn.is_default_cli, vn.label, vn.last_used_at, s.account_code
-        FROM virtual_numbers vn
-        LEFT JOIN subscribers s ON s.id = vn.subscriber_id
-        ORDER BY vn.pool_status, vn.number_e164
-        """
-    ).fetchall()
+    if actor is None:
+        # Internal / admin caller: full inventory
+        rows = conn.execute(
+            """
+            SELECT vn.id, vn.number_e164, vn.number_type, vn.pool_status,
+                   vn.is_default_cli, vn.label, vn.last_used_at, s.account_code
+            FROM virtual_numbers vn
+            LEFT JOIN subscribers s ON s.id = vn.subscriber_id
+            ORDER BY vn.pool_status, vn.number_e164
+            """
+        ).fetchall()
+    else:
+        # Authenticated subscriber: own numbers + unassigned available pool DIDs only
+        rows = conn.execute(
+            """
+            SELECT vn.id, vn.number_e164, vn.number_type, vn.pool_status,
+                   vn.is_default_cli, vn.label,
+                   CASE WHEN vn.subscriber_id = %s THEN vn.last_used_at ELSE NULL END AS last_used_at,
+                   CASE WHEN vn.subscriber_id = %s THEN s.account_code ELSE NULL END AS account_code
+            FROM virtual_numbers vn
+            LEFT JOIN subscribers s ON s.id = vn.subscriber_id
+            WHERE vn.subscriber_id = %s OR vn.subscriber_id IS NULL
+            ORDER BY vn.pool_status, vn.number_e164
+            """,
+            (actor["id"], actor["id"], actor["id"]),
+        ).fetchall()
     return {
         "summary": {r["pool_status"]: r["count"] for r in counts},
         "numbers": [{**r, "id": str(r["id"])} for r in rows],

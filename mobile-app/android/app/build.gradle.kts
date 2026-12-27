@@ -16,14 +16,22 @@ val copyMkcertCa = tasks.register("copyMkcertCa") {
     doLast {
         if (!dest.exists()) {
             dest.parentFile.mkdirs()
-            val proc = ProcessBuilder("mkcert", "-CAROOT").start()
-            val caRoot = proc.inputStream.bufferedReader().readText().trim()
-            proc.waitFor()
-            val src = file("$caRoot/rootCA.pem")
-            if (src.exists()) {
-                src.copyTo(dest, overwrite = true)
-            } else {
-                // Keep placeholder comment so resource compilation works in CI without mkcert
+            val copied = try {
+                val proc = ProcessBuilder("mkcert", "-CAROOT").start()
+                val caRoot = proc.inputStream.bufferedReader().readText().trim()
+                val exitCode = proc.waitFor()
+                val src = file("$caRoot/rootCA.pem")
+                if (exitCode == 0 && caRoot.isNotBlank() && src.exists()) {
+                    src.copyTo(dest, overwrite = true)
+                    true
+                } else {
+                    false
+                }
+            } catch (_: Exception) {
+                false
+            }
+            if (!copied) {
+                // Keep placeholder comment so resource compilation works in CI without mkcert (DEF-15)
                 dest.writeText("# Run mkcert -install locally to trust Call_Helper dev TLS\n")
             }
         }
@@ -102,4 +110,7 @@ dependencies {
     // Free Firebase Spark FCM data-only wake-up (plugin applied only when google-services.json exists)
     implementation(platform("com.google.firebase:firebase-bom:33.10.0"))
     implementation("com.google.firebase:firebase-messaging")
+
+    // Gate 4 (DEF-08): Google Tink Ed25519 compatible across Android API 26-36 (Apache 2.0)
+    implementation("com.google.crypto.tink:tink-android:1.15.0")
 }

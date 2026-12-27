@@ -18,22 +18,89 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
 from psycopg import Connection
+try:
+    import redis as redis_lib
+except ImportError:  # pragma: no cover
+    redis_lib = None
 
 from app.config import get_settings
 from app.db import get_conn
 
 _bearer = HTTPBearer(auto_error=False)
 
+_redis_client: Any = None
+_redis_url_cached: str | None = None
+
+_LUA_SLIDING_CHECK = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local max_hits = tonumber(ARGV[3])
+local member = ARGV[4]
+local record = tonumber(ARGV[5])
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+local count = redis.call('ZCARD', key)
+if count >= max_hits then
+  return 0
+end
+if record == 1 then
+  redis.call('ZADD', key, now, member)
+  redis.call('EXPIRE', key, math.ceil(window) + 5)
+end
+return 1
+"""
+
+
+def get_redis_client() -> Any:
+    """Return a shared Redis client when REDIS_URL is configured and reachable, else None."""
+    global _redis_client, _redis_url_cached
+    url = get_settings().redis_url
+    if not url or redis_lib is None:
+        return None
+    if _redis_client is not None and _redis_url_cached == url:
+        return _redis_client
+    try:
+        client = redis_lib.Redis.from_url(
+            url,
+            decode_responses=True,
+            socket_connect_timeout=1.0,
+            socket_timeout=1.0,
+        )
+        client.ping()
+        _redis_client = client
+        _redis_url_cached = url
+        return _redis_client
+    except Exception:
+        _redis_client = None
+        _redis_url_cached = None
+        return None
+
+
+def reset_redis_client_cache() -> None:
+    global _redis_client, _redis_url_cached
+    _redis_client = None
+    _redis_url_cached = None
+
 
 class AuthFailureRateLimiter:
-    """Thread-safe sliding-window failure limiter (returns HTTP 429 after max_failures)."""
+    """Sliding-window failure limiter backed by Redis when configured (multi-worker safe)."""
 
-    def __init__(self, max_failures: int = 5, window_seconds: int = 60, detail: str = "Too many failed login attempts. Try again later.") -> None:
+    def __init__(
+        self,
+        max_failures: int = 5,
+        window_seconds: int = 60,
+        detail: str = "Too many failed login attempts. Try again later.",
+        namespace: str = "auth_fail",
+    ) -> None:
         self.max_failures = max_failures
         self.window_seconds = window_seconds
         self.detail = detail
+        self.namespace = namespace
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
+
+    def _rkey(self, key: str) -> str:
+        return f"ch:rl:{self.namespace}:{key}"
 
     def _prune(self, dq: deque[float], now: float) -> None:
         cutoff = now - self.window_seconds
@@ -41,6 +108,18 @@ class AuthFailureRateLimiter:
             dq.popleft()
 
     def check(self, key: str) -> None:
+        rc = get_redis_client()
+        if rc is not None:
+            try:
+                now = time.time()
+                ok = rc.eval(_LUA_SLIDING_CHECK, 1, self._rkey(key), now, self.window_seconds, self.max_failures, "chk", 0)
+                if int(ok) == 0:
+                    raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=self.detail)
+                return
+            except HTTPException:
+                raise
+            except Exception:
+                pass
         now = time.monotonic()
         with self._lock:
             dq = self._hits[key]
@@ -49,6 +128,15 @@ class AuthFailureRateLimiter:
                 raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=self.detail)
 
     def record_failure(self, key: str) -> None:
+        rc = get_redis_client()
+        if rc is not None:
+            try:
+                now = time.time()
+                member = f"{now:.6f}:{secrets.token_hex(4)}"
+                rc.eval(_LUA_SLIDING_CHECK, 1, self._rkey(key), now, self.window_seconds, self.max_failures + 1000, member, 1)
+                return
+            except Exception:
+                pass
         now = time.monotonic()
         with self._lock:
             dq = self._hits[key]
@@ -56,25 +144,62 @@ class AuthFailureRateLimiter:
             dq.append(now)
 
     def clear(self, key: str) -> None:
+        rc = get_redis_client()
+        if rc is not None:
+            try:
+                rc.delete(self._rkey(key))
+            except Exception:
+                pass
         with self._lock:
             self._hits.pop(key, None)
 
     def reset(self) -> None:
+        rc = get_redis_client()
+        if rc is not None:
+            try:
+                keys = list(rc.scan_iter(match=f"ch:rl:{self.namespace}:*"))
+                if keys:
+                    rc.delete(*keys)
+            except Exception:
+                pass
         with self._lock:
             self._hits.clear()
 
 
 class RequestRateLimiter:
-    """Thread-safe per-key sliding-window request limiter."""
+    """Sliding-window request limiter backed by Redis when configured (multi-worker safe)."""
 
-    def __init__(self, max_requests: int = 30, window_seconds: int = 60, detail: str = "Too many requests. Try again later.") -> None:
+    def __init__(
+        self,
+        max_requests: int = 30,
+        window_seconds: int = 60,
+        detail: str = "Too many requests. Try again later.",
+        namespace: str = "req",
+    ) -> None:
         self.max_requests = max_requests
         self.window_seconds = window_seconds
         self.detail = detail
+        self.namespace = namespace
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
+    def _rkey(self, key: str) -> str:
+        return f"ch:rl:{self.namespace}:{key}"
+
     def check(self, key: str) -> None:
+        rc = get_redis_client()
+        if rc is not None:
+            try:
+                now = time.time()
+                member = f"{now:.6f}:{secrets.token_hex(4)}"
+                ok = rc.eval(_LUA_SLIDING_CHECK, 1, self._rkey(key), now, self.window_seconds, self.max_requests, member, 1)
+                if int(ok) == 0:
+                    raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=self.detail)
+                return
+            except HTTPException:
+                raise
+            except Exception:
+                pass
         now = time.monotonic()
         cutoff = now - self.window_seconds
         with self._lock:
@@ -86,17 +211,26 @@ class RequestRateLimiter:
             dq.append(now)
 
     def reset(self) -> None:
+        rc = get_redis_client()
+        if rc is not None:
+            try:
+                keys = list(rc.scan_iter(match=f"ch:rl:{self.namespace}:*"))
+                if keys:
+                    rc.delete(*keys)
+            except Exception:
+                pass
         with self._lock:
             self._hits.clear()
 
 
-login_failure_limiter = AuthFailureRateLimiter(max_failures=5, window_seconds=60)
+login_failure_limiter = AuthFailureRateLimiter(max_failures=5, window_seconds=60, namespace="login_fail")
 ip_auth_burst_limiter = AuthFailureRateLimiter(
     max_failures=30,
     window_seconds=60,
     detail="Too many failed authentication attempts from this IP. Try again later.",
+    namespace="ip_burst",
 )
-auth_ip_limiter = RequestRateLimiter(max_requests=30, window_seconds=60)
+auth_ip_limiter = RequestRateLimiter(max_requests=30, window_seconds=60, namespace="auth_ip")
 
 
 def compute_sip_md5_cred(username: str, realm: str, password: str) -> str:

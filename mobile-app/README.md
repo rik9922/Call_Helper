@@ -1,26 +1,23 @@
-# Call_Helper Mobile App — Native Lock-Screen Calling Scaffold
+# Call_Helper Native Android App (`mobile-app/android/`)
 
-React Native + TypeScript blueprint for **SIM-less, Wi-Fi-first native ringing** so a locked phone behaves like a cellular dialer without any SIM card or SMS OTP.
+Standalone **Kotlin + Jetpack Compose** Android VoIP client (`com.callhelper.wifiphone`, `minSdk=26`, `targetSdk=34`, `compileSdk=36`) for **SIM-less, Wi-Fi-first calling** with zero SMS OTP.
 
-## Architecture
+## Current Architecture
+- **Telecom Integration:** Jetpack **`androidx.core:core-telecom:1.1.0`** (`CallsManager`) — registers both incoming and outgoing VoIP calls natively (`CallTelecomManager.kt`).
+- **Media Engine:** **`io.github.webrtc-sdk:android:150.7871.10`** (`WebRtcAudioEngine.kt`) — DTLS-SRTP + Opus with hardware AEC/NS and `WIFI_MODE_FULL_LOW_LATENCY` lock.
+- **Cryptographic Identity (API 26–36):** **Google Tink `Ed25519Sign`** (`KeystoreEd25519.kt`) — generates RFC 8032 Ed25519 keys compatible across Android 8–16, wrapped at rest with `AndroidKeyStore` AES-256-GCM.
+- **Session & Refresh Custody:** `SecureSessionStore.kt` stores AES-256-GCM wrapped JWT + rotating `refresh_token` (`ControlApiClient.kt` auto-refreshes once on HTTP `401`).
+- **Background Ringing:** Foreground service (`CallForegroundService.kt`, `phoneCall|microphone`) + optional free Firebase Spark **FCM HTTP v1 data-only** wake-up (`CallHelperFirebaseMessagingService.kt`, applied conditionally only when local gitignored `google-services.json` is present).
+- **Local Dev TLS:** `network_security_config.xml` sets `cleartextTrafficPermitted="false"` and trusts `@raw/callhelper_root_ca`. `copyMkcertCa` falls back cleanly to a placeholder comment when `mkcert` is not installed (CI-safe).
 
-| Platform | Wake-Up Mechanism | Native Call UI & Audio |
-| --- | --- | --- |
-| **Android** | High-priority **data-only** FCM message (`CallHelperFirebaseMessagingService.kt`) | Self-managed `ConnectionService` (`CallHelperConnectionService.kt`) + `TelecomManager.addNewIncomingCall()` |
-| **iOS** | **PushKit** VoIP push (`PushKitManager.swift`) | **CallKit** `CXProvider` (`CallKitManager.swift`) — reported synchronously per iOS 13+ rules |
+## Build & Lint
+```bash
+cd mobile-app/android
+./gradlew lintDebug assembleDebug
+```
 
-## Files
-- `src/telecom/types.ts` & `src/telecom/CallKeepBridge.ts` — unified JS ↔ Native bridge
-- `android/app/src/main/java/com/callhelper/telecom/CallHelperConnectionService.kt`
-- `android/app/src/main/java/com/callhelper/telecom/CallHelperFirebaseMessagingService.kt`
-- `android/app/src/main/AndroidManifest.telecom.xml`
-- `ios/CallHelperTelecom/CallKitManager.swift` & `PushKitManager.swift`
-
-## Wiring Flow (End-to-End)
-1. Caller places call → Kamailio / `control-api` checks if callee WSS socket is live.
-2. If device is backgrounded/locked, push dispatcher sends **data-only FCM** (Android) or **PushKit VoIP push** (iOS).
-3. OS wakes app → native layer triggers **full-screen lock-screen ring** (`ConnectionService` / `CallKit`).
-4. App connects WSS (`wss://<host>:8089/ws`), registers, receives re-forked `INVITE`, and binds `react-native-webrtc` audio when the user taps **Answer**.
-5. For **zero-internet same-Wi-Fi calls**, `CHANGE_WIFI_MULTICAST_STATE` enables discovery compatible with `offline-lan/lan_peer.py`.
-
-> **Note:** Full Android/iOS binary builds require Android Studio / Xcode SDKs and Firebase/APNs developer accounts (kept out of the ₹0 local lab).
+## Known Tracked Next Steps (Gates 5–6)
+See [docs/research/architecture-program/PHASED_IMPLEMENTATION_ROADMAP.md](../docs/research/architecture-program/PHASED_IMPLEMENTATION_ROADMAP.md):
+- Replace temporary `SipWssClient.kt` with the unified JSON/WSS client signaling (`ADR-01`, Gate 5).
+- Wire `ConnectivityManager.NetworkCallback` + `restartIce()` for `IP→IP` recovery (`DEF-07`, Gate 5).
+- Integrate authenticated `NsdManager` + Ed25519-signed offline LAN WebRTC (`DEF-10`, Gate 6).

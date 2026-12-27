@@ -1,0 +1,129 @@
+name: Call_Helper CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  control-api:
+    name: control-api (Alembic + pytest + pip-audit)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: callhelper_test
+          POSTGRES_USER: callhelper
+          POSTGRES_PASSWORD: ci_test_db_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U callhelper -d callhelper_test"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    defaults:
+      run:
+        working-directory: control-api
+    env:
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: callhelper_test
+      POSTGRES_USER: callhelper
+      POSTGRES_PASSWORD: ci_test_db_password
+      DATABASE_URL: postgresql://callhelper:ci_test_db_password@127.0.0.1:5432/callhelper_test
+      REDIS_URL: redis://127.0.0.1:6379/0
+      JWT_SECRET: ci-only-ephemeral-jwt-secret-not-for-prod-0123456789
+      SIP_DERIVATION_KEY: ci-only-ephemeral-sip-derivation-key-0123456789abcdef
+      SIP_KEY_VERSION: "1"
+      INTERNAL_API_TOKEN: ci-only-ephemeral-internal-token-0123456789
+      PROXY_SHARED_SECRET: ci-only-ephemeral-proxy-secret-0123456789
+      REGISTRATION_MODE: invite_only
+      REGISTRATION_INVITE_CODE: ci-invite-code-only
+      SIP_PASS_1001: ci_sip_pass_1001_only
+      SIP_PASS_1002: ci_sip_pass_1002_only
+      SIP_PASS_1003: ci_sip_pass_1003_only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Initialize test schema (001..009) & run Alembic upgrade head
+        run: |
+          for f in ../infra/postgres/init/00[1-9]*.sql; do
+            PGPASSWORD="$POSTGRES_PASSWORD" psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f "$f"
+          done
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt -r requirements-dev.txt pip-audit
+      - name: Stamp baseline & run Alembic migrations
+        run: |
+          alembic stamp 0001_baseline
+          alembic upgrade head
+      - name: Run pytest
+        run: pytest -q
+      - name: Run pip-audit
+        run: pip-audit -r requirements.txt
+
+  web-dialer:
+    name: web-dialer (eslint + tsc + npm audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web-dialer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web-dialer/package-lock.json
+      - run: npm ci
+      - run: npx eslint .
+      - run: npx tsc --noEmit
+      - run: npm audit --omit=dev
+
+  infra-config:
+    name: infra (Kamailio syntax check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate temporary self-signed certs for syntax check
+        run: |
+          mkdir -p infra/certs
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout infra/certs/localhost+lan-key.pem -out infra/certs/localhost+lan.pem -days 1 -subj "/CN=localhost"
+      - name: Validate kamailio.cfg
+        run: |
+          docker run --rm \
+            -v "$PWD/infra/kamailio/kamailio.cfg:/etc/kamailio/kamailio.cfg:ro" \
+            -v "$PWD/infra/kamailio/tls.cfg:/etc/kamailio/tls.cfg:ro" \
+            -v "$PWD/infra/certs:/etc/kamailio/certs:ro" \
+            ghcr.io/kamailio/kamailio:6.1.6-trixie \
+            kamailio -c -f /etc/kamailio/kamailio.cfg
+
+  android:
+    name: android (lintDebug + assembleDebug without mkcert)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile-app/android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build & lint APK without mkcert installed
+        run: ./gradlew lintDebug assembleDebug --no-daemon

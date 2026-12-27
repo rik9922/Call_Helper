@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Globe, Plus, RefreshCw, Shield, Wifi } from "lucide-react";
+import { Globe, RefreshCw, Shield, Wifi } from "lucide-react";
 import { api } from "@/lib/api";
 import type { EnumRecord } from "@/lib/types";
 import type { SipPhoneApi } from "@/lib/useSipPhone";
@@ -13,23 +13,6 @@ interface NetworkLabViewProps {
 export function NetworkLabView({ phone }: NetworkLabViewProps) {
   const [apiStatus, setApiStatus] = useState<string>("checking…");
   const [enumRecords, setEnumRecords] = useState<EnumRecord[]>([]);
-  const [enumNum, setEnumNum] = useState("");
-  const [enumUri, setEnumUri] = useState("");
-  const [notice, setNotice] = useState<string | null>(null);
-
-  const loadLab = async () => {
-    try {
-      const h = await api.health();
-      setApiStatus(h.status);
-    } catch {
-      setApiStatus("unreachable");
-    }
-    try {
-      setEnumRecords(await api.getEnum());
-    } catch {
-      // Ignore
-    }
-  };
 
   useEffect(() => {
     let cancelled = false;
@@ -53,25 +36,6 @@ export function NetworkLabView({ phone }: NetworkLabViewProps) {
       cancelled = true;
     };
   }, []);
-
-  const handleAddEnum = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setNotice(null);
-    try {
-      const saved = await api.upsertEnum({
-        number: enumNum.trim(),
-        sip_uri: enumUri.trim(),
-        owner_type: "peered_voip",
-        description: "Added from Network Lab",
-      });
-      setNotice(`Saved ENUM route ${saved.number_e164} → ${saved.sip_uri}`);
-      setEnumNum("");
-      setEnumUri("");
-      await loadLab();
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "Failed to save ENUM entry");
-    }
-  };
 
   return (
     <div className="space-y-6">
@@ -188,36 +152,11 @@ export function NetworkLabView({ phone }: NetworkLabViewProps) {
 
       <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-          <h2 className="text-sm font-semibold text-slate-900">Private ENUM / Peered IP Registry (Read-Only)</h2>
+          <h2 className="text-sm font-semibold text-slate-900">Private ENUM / Peered IP Registry</h2>
           <span className="text-[11px] font-medium text-slate-500 bg-slate-100 px-2.5 py-0.5 rounded-full">
-            Writes require X-Internal-Token
+            Read-Only · Managed via X-Internal-Token
           </span>
         </div>
-        <form onSubmit={handleAddEnum} className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
-          <input
-            type="text"
-            required
-            value={enumNum}
-            onChange={(e) => setEnumNum(e.target.value)}
-            placeholder="+919800000099"
-            className="px-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg font-mono"
-          />
-          <input
-            type="text"
-            required
-            value={enumUri}
-            onChange={(e) => setEnumUri(e.target.value)}
-            placeholder="sip:peer@voip.local"
-            className="px-3.5 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg font-mono"
-          />
-          <button
-            type="submit"
-            className="px-4 py-2 text-sm font-medium bg-slate-900 hover:bg-slate-800 text-white rounded-lg flex items-center justify-center gap-1.5"
-          >
-            <Plus className="w-4 h-4" /> Add Peered Route (₹0)
-          </button>
-        </form>
-        {notice && <p className="text-xs text-emerald-700 mb-3">{notice}</p>}
 
         <div tabIndex={0} role="region" aria-label="Private ENUM Registry" className="table-wrapper">
           <table className="w-full text-sm text-left">

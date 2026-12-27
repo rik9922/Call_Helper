@@ -310,7 +310,15 @@ async function main() {
       pageC.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "IDLE", { timeout: 10000 }),
       pageA.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "IDLE", { timeout: 10000 }),
     ]);
-    console.log("[PASS] Dynamic user 1004 -> 1001 call completed cleanly!");
+    // Gate 4 (DEF-20): verify JWT and Ed25519 keys are NOT stored in localStorage
+    const lsLeak = await pageC.evaluate(() => {
+      const keys = Object.keys(window.localStorage);
+      return keys.filter((k) => k === "callhelper_jwt" || k.includes("ed25519"));
+    });
+    if (lsLeak.length > 0) {
+      throw new Error(`Security regression: sensitive keys found in localStorage: ${lsLeak.join(", ")}`);
+    }
+    console.log("[PASS] Dynamic user 1004 -> 1001 call completed cleanly (0 sensitive keys in localStorage)!");
     await ctxC.close();
 
     console.log("\n=== STEP 6: Ed25519 Browser Keypair Signup -> Sign Out -> Challenge Login ===");
