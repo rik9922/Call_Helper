@@ -1,8 +1,8 @@
 # Call_Helper — Master Research, Audit & Architecture Program
 
 - **Baseline Audited Commit:** `561148a` (`main`, tag `v1.0.0-sandbox-candidate`)
-- **Program Status:** Stages 1, 2, and 3 **Complete** — awaiting **Gate 3 Architecture Approval** before any Gate 4 application code changes.
-- **Boundary Integrity:** Zero production source code, database schemas, Docker/SIP configs, or existing tests were modified during Stages 1–3.
+- **Program Status:** Stages 1–3 **Complete** AND **Gates 4, 5, 6, 7, 8, 9 (Local Software Compliance Prep), and 10 Implemented & Verified** (`v1.1.0` → `v2.0.0-release-candidate`). See [gate10-validation-report.md](../gate10-validation-report.md) for live evidence (`DEF-01`–`DEF-22` software defects closed).
+- **Externally Gated Items:** Commercial PSTN/UL-VNO activation (`TRUNK_MODE=real_sip`) remains disabled pending Indian telecom counsel, UL-VNO/NSO MOU or DoT Regulatory Sandbox (`G.S.R. 905(E)`) order, DigiLocker eKYC, multi-OEM hardware matrix (Samsung/Pixel/API 26–32), and CERT-In VAPT.
 
 ## Master Deliverable Index (`DOC-01`–`DOC-10`)
 

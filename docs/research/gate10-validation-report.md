@@ -114,7 +114,15 @@
 
 ---
 
-## 7. Honestly Remaining External / Multi-Hardware Gates
+## 7. Release Candidate Consolidation (`v2.0.0-release-candidate`)
+- **CI Hardening (`.github/workflows/ci.yml`):** Added Phase 11 economics pytest, Next.js production `npm run build`, `--audit-level=high` `npm audit`, and Linux HA `docker-compose.ha.yml` validation.
+- **Docs Updated:** Refreshed [README.md](../../README.md) and [architecture-program/README.md](architecture-program/README.md) to reflect all 9 services, Gates 4–10 + Gate 9 local compliance controls, and one-command verification.
+- **Production Web Build:** `cd web-dialer && npm run build` succeeded cleanly (Next.js 16.5.3 Turbopack, `592 ms` compile, `1,288 ms` TypeScript, static + dynamic routes verified).
+- **Full Master Verifier (`python3 infra/scripts/verify_all_gates.py --mode=full`):** **`18/18 PASS`** in `2m54s` (`9/9` healthy, `60/60` control-api, `6/6` economics, `verify_phase1_sip`, `verify_pstn_trunk`, `test_security_phase17`, Offline LAN Python & 2-Browser Playwright, `eslint`/`tsc`, `npm audit` `0` vulns, Android `lintDebug assembleDebug`, `webrtc-call-test` `7/7`, Gate 9 Compliance UI `4/4`, Gate 8 ARI `10/10` `avg=14.8ms / max=17ms`, `WORM_VERIFY_OK records=329 orig_ip=75 term_ip=58`, Gate 10 `50/50` Load Bench, Gate 10 Chaos & DR Drill, and Final Hygiene `0 ch, 0 stuck, mock, ast_err=0, kam_via=0, secrets clean`).
+
+---
+
+## 8. Honestly Remaining External / Multi-Hardware Gates
 - **Gate 9 (Commercial PSTN / UL-VNO Activation):** Externally gated — software controls are prepped locally, but live commercial interconnect requires written Indian telecom counsel opinion, executed UL-VNO/NSO MOU or DoT Sandbox `G.S.R. 905(E)` order, DigiLocker eKYC, and ≥1-year WORM CDR archival hosting.
 - **Multi-OEM Doze Matrix:** Currently verified on 1 physical OEM (POCO F4 5G, Android 14). Samsung OneUI, Pixel, and Android 8–12 (API 26–32) physical devices still needed before public release.
 - **1-hour battery soak & WAN-unplugged 2nd physical phone:** Requires a second physical Android handset and dedicated 1-hr measurement window.

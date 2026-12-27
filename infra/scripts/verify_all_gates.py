@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -47,7 +48,7 @@ class CheckResult:
     summary: str
 
 
-def _run_shell(cmd: list[str], *, cwd: Path = REPO_ROOT, timeout: int = 240) -> tuple[bool, float, str]:
+def _run_shell(cmd: list[str], *, cwd: Path = REPO_ROOT, timeout: int = 240, env: dict[str, str] | None = None) -> tuple[bool, float, str]:
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
@@ -56,6 +57,7 @@ def _run_shell(cmd: list[str], *, cwd: Path = REPO_ROOT, timeout: int = 240) -> 
             text=True,
             capture_output=True,
             timeout=timeout,
+            env=env,
             check=False,
         )
         dt = time.monotonic() - t0
@@ -130,7 +132,7 @@ def check_worm_cli() -> CheckResult:
         ]
     )
     summary = next((ln.strip() for ln in out.splitlines() if ln.startswith("WORM_VERIFY_")), _tail_line(out, "done"))
-    return CheckResult("12. WORM CDR Export & Verify", ok and "WORM_VERIFY_OK" in out, dt, summary[:90])
+    return CheckResult("15. WORM CDR Export & Verify", ok and "WORM_VERIFY_OK" in out, dt, summary[:90])
 
 
 def check_hygiene_and_logs() -> CheckResult:
@@ -182,7 +184,16 @@ def check_hygiene_and_logs() -> CheckResult:
 
     ok = len(issues) == 0
     summary = "0 ch, 0 stuck, mock, ast_err=0, kam_via=0, secrets clean" if ok else "; ".join(issues)
-    return CheckResult("13. Hygiene, Logs & Secrets", ok, time.monotonic() - t0, summary[:90])
+    return CheckResult("18. Hygiene, Logs & Secrets", ok, time.monotonic() - t0, summary[:90])
+
+
+def _android_env() -> dict[str, str]:
+    env = dict(os.environ)
+    brew_jdk17 = Path("/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home")
+    if brew_jdk17.is_dir():
+        env["JAVA_HOME"] = str(brew_jdk17)
+        env["PATH"] = f"{brew_jdk17 / 'bin'}:{env.get('PATH', '')}"
+    return env
 
 
 def main() -> int:
@@ -195,30 +206,33 @@ def main() -> int:
     results.append(check_control_api_pytest())
     results.append(check_economics_pytest())
 
-    simple_checks: list[tuple[str, list[str], Path]] = [
-        ("4. Phase 1 SIP Loopback", ["python3", "infra/scripts/verify_phase1_sip.py"], REPO_ROOT),
-        ("5. Phase 9 PSTN Trunk (mock)", ["python3", "infra/scripts/verify_pstn_trunk.py"], REPO_ROOT),
-        ("6. Phase 17 Security Probes", ["python3", "infra/scripts/test_security_phase17.py"], REPO_ROOT),
-        ("7. Offline LAN Python Selftest", [str(REPO_ROOT / "offline-lan/.venv/bin/python"), "offline-lan/lan_peer.py", "--selftest"], REPO_ROOT),
-        ("8. Web-Dialer ESLint & TSC", ["sh", "-c", "npx eslint . && npx tsc --noEmit"], REPO_ROOT / "web-dialer"),
-        ("9. WebRTC 2-Browser Call (7/7)", ["node", "web-dialer/scripts/webrtc-call-test.mjs"], REPO_ROOT),
-        ("10. Gate 9 Compliance UI", ["node", "web-dialer/scripts/test-gate9-compliance-ui.mjs"], REPO_ROOT),
-        ("11. Gate 8 ARI 10-Trial", ["python3", "infra/scripts/test_gate8_ari_rescue_trials.py"], REPO_ROOT),
+    simple_checks: list[tuple[str, list[str], Path, dict[str, str] | None]] = [
+        ("4. Phase 1 SIP Loopback", ["python3", "infra/scripts/verify_phase1_sip.py"], REPO_ROOT, None),
+        ("5. Phase 9 PSTN Trunk (mock)", ["python3", "infra/scripts/verify_pstn_trunk.py"], REPO_ROOT, None),
+        ("6. Phase 17 Security Probes", ["python3", "infra/scripts/test_security_phase17.py"], REPO_ROOT, None),
+        ("7. Offline LAN Python Selftest", [str(REPO_ROOT / "offline-lan/.venv/bin/python"), "offline-lan/lan_peer.py", "--selftest"], REPO_ROOT, None),
+        ("8. Offline LAN 2-Browser Call", ["node", "offline-lan/test_lan_webrtc.mjs"], REPO_ROOT, None),
+        ("9. Web-Dialer ESLint & TSC", ["sh", "-c", "npx eslint . && npx tsc --noEmit"], REPO_ROOT / "web-dialer", None),
+        ("10. Web-Dialer npm audit", ["npm", "audit", "--omit=dev", "--audit-level=high"], REPO_ROOT / "web-dialer", None),
+        ("11. Android Lint & Debug APK", ["./gradlew", "lintDebug", "assembleDebug", "--quiet"], REPO_ROOT / "mobile-app/android", _android_env()),
+        ("12. WebRTC 2-Browser Call (7/7)", ["node", "web-dialer/scripts/webrtc-call-test.mjs"], REPO_ROOT, None),
+        ("13. Gate 9 Compliance UI", ["node", "web-dialer/scripts/test-gate9-compliance-ui.mjs"], REPO_ROOT, None),
+        ("14. Gate 8 ARI 10-Trial", ["python3", "infra/scripts/test_gate8_ari_rescue_trials.py"], REPO_ROOT, None),
     ]
-    for name, cmd, cwd in simple_checks:
-        if name.startswith("9."):
+    for name, cmd, cwd, env in simple_checks:
+        if name.startswith("12."):
             _run_shell(["docker", "exec", "callhelper-asterisk-core", "asterisk", "-rx", "pjsip qualify 1001"])
             _run_shell(["docker", "exec", "callhelper-asterisk-core", "asterisk", "-rx", "pjsip qualify 1002"])
             time.sleep(4.0)
-        ok, dt, out = _run_shell(cmd, cwd=cwd)
+        ok, dt, out = _run_shell(cmd, cwd=cwd, env=env)
         results.append(CheckResult(name, ok, dt, _tail_line(out, "ok" if ok else "failed")))
 
     results.append(check_worm_cli())
 
     if args.mode == "full":
         for name, cmd in [
-            ("14. Gate 10 50-Call Load Bench", ["python3", "infra/scripts/test_gate10_load_50_concurrent.py"]),
-            ("15. Gate 10 Chaos & DR Drill", ["python3", "infra/scripts/test_gate10_chaos_and_backup_drill.py"]),
+            ("16. Gate 10 50-Call Load Bench", ["python3", "infra/scripts/test_gate10_load_50_concurrent.py"]),
+            ("17. Gate 10 Chaos & DR Drill", ["python3", "infra/scripts/test_gate10_chaos_and_backup_drill.py"]),
         ]:
             ok, dt, out = _run_shell(cmd, cwd=REPO_ROOT, timeout=300)
             results.append(CheckResult(name, ok, dt, _tail_line(out, "ok" if ok else "failed")))
@@ -232,7 +246,8 @@ def main() -> int:
         status = "PASS" if r.passed else "FAIL"
         if r.passed:
             passed += 1
-        print(f"| {r.name} | {status} | {r.duration_s:.1f}s | {r.summary} |")
+        safe_summary = r.summary.replace("|", "/")
+        print(f"| {r.name} | {status} | {r.duration_s:.1f}s | {safe_summary} |")
 
     print(f"\nMASTER_VERIFY={passed}/{len(results)} ({'PASS' if passed == len(results) else 'FAIL'})")
     return 0 if passed == len(results) else 1

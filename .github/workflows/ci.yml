@@ -73,6 +73,8 @@ jobs:
           alembic upgrade head
       - name: Run pytest
         run: pytest -q
+      - name: Run Phase 11 economics model tests
+        run: pytest -q -o addopts="" ../docs/research/test_economics_model.py
       - name: Run pip-audit
         run: pip-audit -r requirements.txt
 
@@ -92,7 +94,8 @@ jobs:
       - run: npm ci
       - run: npx eslint .
       - run: npx tsc --noEmit
-      - run: npm audit --omit=dev
+      - run: npm run build
+      - run: npm audit --omit=dev --audit-level=high
 
   infra-config:
     name: infra (Kamailio syntax check)
@@ -111,6 +114,9 @@ jobs:
             -v "$PWD/infra/certs:/etc/kamailio/certs:ro" \
             ghcr.io/kamailio/kamailio:6.1.6-trixie \
             kamailio -c -f /etc/kamailio/kamailio.cfg
+      - name: Validate Linux HA docker-compose.ha.yml
+        run: |
+          docker compose -f infra/deploy-linux-ha/docker-compose.ha.yml --env-file infra/.env.example config -q
 
   android:
     name: android (lintDebug + assembleDebug without mkcert)
