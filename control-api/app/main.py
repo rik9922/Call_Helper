@@ -16,6 +16,7 @@ from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from psycopg import Connection, errors as pg_errors
 from pydantic import BaseModel, Field
 
@@ -1870,3 +1871,168 @@ def api_list_path_transitions(
         item["created_at"] = item["created_at"].isoformat()
         out.append(item)
     return {"account_code": acct, "transitions": out}
+
+
+def _prom_label(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "")
+
+
+@app.get("/api/v1/metrics")
+def api_metrics(
+    format: Literal["json", "prometheus"] = Query(default="json"),
+    _: None = Depends(require_internal_token),
+    conn: Connection = Depends(get_conn),
+) -> Any:
+    """Internal-only operational metrics (JSON or Prometheus text format). Zero PII/secrets."""
+    settings = get_settings()
+
+    route_rows = conn.execute(
+        """
+        SELECT COALESCE(final_route, route_decision, 'UNKNOWN') AS k, COUNT(*) AS cnt
+        FROM call_detail_records
+        GROUP BY 1
+        ORDER BY 1
+        """
+    ).fetchall()
+    cdrs_by_final_route = {str(r["k"]): int(r["cnt"]) for r in route_rows}
+
+    disp_rows = conn.execute(
+        """
+        SELECT COALESCE(disposition, 'UNKNOWN') AS k, COUNT(*) AS cnt
+        FROM call_detail_records
+        GROUP BY 1
+        ORDER BY 1
+        """
+    ).fetchall()
+    cdrs_by_disposition = {str(r["k"]): int(r["cnt"]) for r in disp_rows}
+
+    offload_row = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS answered_total,
+            COUNT(*) FILTER (
+                WHERE COALESCE(final_route, route_decision) IN ('ROUTE_FREE_IP', 'ROUTE_GUEST_WEB_IP')
+            ) AS answered_ip_free
+        FROM call_detail_records
+        WHERE disposition = 'ANSWERED'
+        """
+    ).fetchone()
+    answered_total = int(offload_row["answered_total"] or 0)
+    answered_ip_free = int(offload_row["answered_ip_free"] or 0)
+    ip_offload_ratio_pct = round((answered_ip_free / answered_total) * 100.0, 2) if answered_total > 0 else 0.0
+
+    ip_cov_row = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS total_24h,
+            COUNT(*) FILTER (WHERE orig_public_ip IS NOT NULL) AS with_orig_ip_24h
+        FROM call_detail_records
+        WHERE started_at >= NOW() - INTERVAL '24 hours'
+        """
+    ).fetchone()
+    total_24h = int(ip_cov_row["total_24h"] or 0)
+    with_orig_ip_24h = int(ip_cov_row["with_orig_ip_24h"] or 0)
+    orig_public_ip_coverage_24h_pct = (
+        round((with_orig_ip_24h / total_24h) * 100.0, 2) if total_24h > 0 else 0.0
+    )
+
+    daily_real_pstn_used_seconds = int(get_daily_real_pstn_used_seconds(conn))
+    daily_real_pstn_budget_seconds = int(settings.pstn_daily_budget_minutes) * 60
+
+    subscribers_active = int(
+        conn.execute("SELECT COUNT(*) AS cnt FROM subscribers WHERE is_active = TRUE").fetchone()["cnt"] or 0
+    )
+    push_tokens_active = int(
+        conn.execute("SELECT COUNT(*) AS cnt FROM device_push_tokens WHERE active = TRUE").fetchone()["cnt"] or 0
+    )
+    dpdp_consented_subscribers = int(
+        conn.execute(
+            "SELECT COUNT(DISTINCT subscriber_id) AS cnt FROM subscriber_consents WHERE granted = TRUE"
+        ).fetchone()["cnt"]
+        or 0
+    )
+
+    ari_raw = ari_orchestrator.status()
+    ari_summary = {
+        "enabled": bool(ari_raw.get("enabled", False)),
+        "connected": bool(ari_raw.get("connected", False)),
+        "active_calls": int(ari_raw.get("active_calls", 0)),
+        "total_sessions": int(ari_raw.get("total_sessions", 0)),
+        "total_rescues": int(ari_raw.get("total_rescues", 0)),
+        "reachable_contacts_count": len(ari_raw.get("reachable_contacts") or {}),
+    }
+
+    if format == "prometheus":
+        lines = [
+            "# HELP callhelper_cdrs_total Total CDR records grouped by final route.",
+            "# TYPE callhelper_cdrs_total counter",
+        ]
+        for route_key, count in cdrs_by_final_route.items():
+            lines.append(f'callhelper_cdrs_total{{final_route="{_prom_label(route_key)}"}} {count}')
+        lines.extend([
+            "# HELP callhelper_cdrs_by_disposition_total Total CDR records grouped by disposition.",
+            "# TYPE callhelper_cdrs_by_disposition_total counter",
+        ])
+        for disp_key, count in cdrs_by_disposition.items():
+            lines.append(f'callhelper_cdrs_by_disposition_total{{disposition="{_prom_label(disp_key)}"}} {count}')
+        lines.extend([
+            "# HELP callhelper_ip_offload_ratio_pct Percentage of answered calls routed over free IP tiers.",
+            "# TYPE callhelper_ip_offload_ratio_pct gauge",
+            f"callhelper_ip_offload_ratio_pct {ip_offload_ratio_pct}",
+            "# HELP callhelper_orig_public_ip_coverage_24h_pct Percentage of last-24h CDRs with orig_public_ip populated.",
+            "# TYPE callhelper_orig_public_ip_coverage_24h_pct gauge",
+            f"callhelper_orig_public_ip_coverage_24h_pct {orig_public_ip_coverage_24h_pct}",
+            "# HELP callhelper_daily_real_pstn_used_seconds Real PSTN seconds consumed today.",
+            "# TYPE callhelper_daily_real_pstn_used_seconds gauge",
+            f"callhelper_daily_real_pstn_used_seconds {daily_real_pstn_used_seconds}",
+            "# HELP callhelper_daily_real_pstn_budget_seconds Daily real PSTN budget ceiling in seconds.",
+            "# TYPE callhelper_daily_real_pstn_budget_seconds gauge",
+            f"callhelper_daily_real_pstn_budget_seconds {daily_real_pstn_budget_seconds}",
+            "# HELP callhelper_subscribers_active Active subscriber accounts.",
+            "# TYPE callhelper_subscribers_active gauge",
+            f"callhelper_subscribers_active {subscribers_active}",
+            "# HELP callhelper_push_tokens_active Active device push tokens.",
+            "# TYPE callhelper_push_tokens_active gauge",
+            f"callhelper_push_tokens_active {push_tokens_active}",
+            "# HELP callhelper_dpdp_consented_subscribers Distinct subscribers with granted DPDP consent.",
+            "# TYPE callhelper_dpdp_consented_subscribers gauge",
+            f"callhelper_dpdp_consented_subscribers {dpdp_consented_subscribers}",
+            "# HELP callhelper_ari_connected Whether the ARI continuity WebSocket is connected (1/0).",
+            "# TYPE callhelper_ari_connected gauge",
+            f"callhelper_ari_connected {1 if ari_summary['connected'] else 0}",
+            "# HELP callhelper_ari_active_calls Active calls currently managed by ARI continuity.",
+            "# TYPE callhelper_ari_active_calls gauge",
+            f"callhelper_ari_active_calls {ari_summary['active_calls']}",
+            "# HELP callhelper_ari_total_rescues Total ARI mid-call rescues completed since start.",
+            "# TYPE callhelper_ari_total_rescues counter",
+            f"callhelper_ari_total_rescues {ari_summary['total_rescues']}",
+            "# HELP callhelper_ari_reachable_contacts Currently reachable PJSIP endpoints tracked via ARI.",
+            "# TYPE callhelper_ari_reachable_contacts gauge",
+            f"callhelper_ari_reachable_contacts {ari_summary['reachable_contacts_count']}",
+            "",
+        ])
+        return PlainTextResponse(
+            content="\n".join(lines),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+    return {
+        "trunk_mode": settings.trunk_mode,
+        "cdrs_by_final_route": cdrs_by_final_route,
+        "cdrs_by_disposition": cdrs_by_disposition,
+        "answered_total": answered_total,
+        "answered_ip_free": answered_ip_free,
+        "ip_offload_ratio_pct": ip_offload_ratio_pct,
+        "orig_ip_last_24h": {
+            "total": total_24h,
+            "with_orig_ip": with_orig_ip_24h,
+            "coverage_pct": orig_public_ip_coverage_24h_pct,
+        },
+        "orig_public_ip_coverage_24h_pct": orig_public_ip_coverage_24h_pct,
+        "daily_real_pstn_used_seconds": daily_real_pstn_used_seconds,
+        "daily_real_pstn_budget_seconds": daily_real_pstn_budget_seconds,
+        "subscribers_active": subscribers_active,
+        "push_tokens_active": push_tokens_active,
+        "dpdp_consented_subscribers": dpdp_consented_subscribers,
+        "ari": ari_summary,
+    }

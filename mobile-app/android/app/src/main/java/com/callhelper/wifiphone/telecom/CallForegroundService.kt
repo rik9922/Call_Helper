@@ -28,6 +28,7 @@ import com.callhelper.wifiphone.lan.LanSignalingServer
 import com.callhelper.wifiphone.lan.PairedPeerStore
 import com.callhelper.wifiphone.net.AdaptivePathFsm
 import com.callhelper.wifiphone.net.ControlApiClient
+import com.callhelper.wifiphone.net.EmergencyGuard
 import com.callhelper.wifiphone.net.PathTransitionEvent
 import com.callhelper.wifiphone.net.JsonSignalClient
 import com.callhelper.wifiphone.net.KeystoreEd25519
@@ -410,8 +411,8 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
     }
 
     fun placeCall(target: String) {
-        val cleaned = target.trim().replace(Regex("[\\s\\-().]"), "").removePrefix("+91").removePrefix("+")
-        if (cleaned in setOf("112", "911", "100", "101", "102", "108", "999")) {
+        if (EmergencyGuard.isEmergency(target)) {
+            val cleaned = EmergencyGuard.normalize(target)
             _uiState.update { it.copy(lastEvent = "Emergency $cleaned requires cellular/native dialer") }
             return
         }

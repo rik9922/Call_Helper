@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.callhelper.wifiphone.BuildConfig
 import com.callhelper.wifiphone.net.ControlApiClient
+import com.callhelper.wifiphone.net.EmergencyGuard
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -479,8 +480,8 @@ private fun DialerView(service: CallForegroundService, state: PhoneUiState) {
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        val cleanedTarget = target.trim().replace(Regex("[\\s\\-().]"), "").removePrefix("+91").removePrefix("+")
-                        val isEmergency = cleanedTarget in setOf("112", "911", "100", "101", "102", "108", "999")
+                        val cleanedTarget = EmergencyGuard.normalize(target)
+                        val isEmergency = EmergencyGuard.isEmergency(target)
                         if (isEmergency) {
                             Card(
                                 colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF2F2)),

@@ -3,9 +3,12 @@
 
 Modes:
     --mode=fast  (default): Core Docker, pytest, economics, SIP, security, offline-lan selftest,
-                            web lint/tsc, 2-browser WebRTC, Gate 9 Compliance UI, Gate 8 ARI
-                            10-trial, WORM CDR export/verify, and live hygiene/log assertions.
+                            web lint/tsc, Android JVM tests/lint/APK, 2-browser WebRTC, Gate 9
+                            Compliance UI, Gate 8 ARI 10-trial, WORM CDR export/verify, internal
+                            metrics endpoint, and full-lifetime log/hygiene assertions.
     --mode=full:            Adds Gate 10 50-call load bench + Chaos & Postgres DR drill.
+    --with-android:         Also installs the freshly built debug APK on the connected SIM-less
+                            Android device (zero adb reverse) and runs live hardware checks.
 
 Never prints secrets or raw infra/.env values.
 """
@@ -20,7 +23,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from urllib import request as url_request
+from urllib import error as url_error, request as url_request
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INFRA_COMPOSE = REPO_ROOT / "infra" / "docker-compose.yml"
@@ -135,7 +138,76 @@ def check_worm_cli() -> CheckResult:
     return CheckResult("15. WORM CDR Export & Verify", ok and "WORM_VERIFY_OK" in out, dt, summary[:90])
 
 
-def check_hygiene_and_logs() -> CheckResult:
+def check_metrics_endpoint() -> CheckResult:
+    t0 = time.monotonic()
+    try:
+        try:
+            with url_request.urlopen("http://127.0.0.1:8000/api/v1/metrics", timeout=5) as resp:
+                return CheckResult("15b. Internal Metrics Endpoint", False, time.monotonic() - t0, f"unauth expected 401, got {resp.status}")
+        except url_error.HTTPError as exc:
+            if exc.code != 401:
+                return CheckResult("15b. Internal Metrics Endpoint", False, time.monotonic() - t0, f"unauth expected 401, got {exc.code}")
+
+        internal_tok = _load_env_key("INTERNAL_API_TOKEN")
+        req_json = url_request.Request(
+            "http://127.0.0.1:8000/api/v1/metrics",
+            headers={"X-Internal-Token": internal_tok},
+        )
+        with url_request.urlopen(req_json, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        ari = data.get("ari") or {}
+        if "ip_offload_ratio_pct" not in data or "connected" not in ari:
+            return CheckResult("15b. Internal Metrics Endpoint", False, time.monotonic() - t0, "missing expected JSON metrics keys")
+
+        req_prom = url_request.Request(
+            "http://127.0.0.1:8000/api/v1/metrics?format=prometheus",
+            headers={"X-Internal-Token": internal_tok},
+        )
+        with url_request.urlopen(req_prom, timeout=5) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            prom_text = resp.read().decode("utf-8")
+        if not ctype.startswith("text/plain") or "callhelper_ari_connected " not in prom_text:
+            return CheckResult("15b. Internal Metrics Endpoint", False, time.monotonic() - t0, "invalid prometheus response")
+
+        summary = (
+            f"401 unauth, JSON+Prom OK, offload={data.get('ip_offload_ratio_pct')}%, "
+            f"orig_ip_24h={data.get('orig_public_ip_coverage_24h_pct')}%, ari={int(bool(ari.get('connected')))}"
+        )
+        return CheckResult("15b. Internal Metrics Endpoint", True, time.monotonic() - t0, summary[:90])
+    except Exception as exc:
+        return CheckResult("15b. Internal Metrics Endpoint", False, time.monotonic() - t0, f"err={exc}"[:90])
+
+
+def _check_adb_device_and_install() -> tuple[bool, str]:
+    ok_dev, _, out_dev = _run_shell(["adb", "devices"])
+    if not ok_dev:
+        return False, "adb devices failed"
+    online = [
+        ln.split()[0]
+        for ln in out_dev.splitlines()[1:]
+        if "\tdevice" in ln
+    ]
+    if not online:
+        return False, "no online ADB device found"
+    ok_rev, _, out_rev = _run_shell(["adb", "reverse", "--list"])
+    if not ok_rev or out_rev.strip():
+        return False, f"adb reverse not empty: {out_rev.strip()[:50]}"
+    apk_path = REPO_ROOT / "mobile-app/android/app/build/outputs/apk/debug/app-debug.apk"
+    if not apk_path.is_file():
+        return False, "debug APK missing"
+    ok_inst, _, out_inst = _run_shell(["adb", "install", "-r", str(apk_path)], timeout=120)
+    if not ok_inst or "Success" not in out_inst:
+        return False, _tail_line(out_inst, "adb install failed")
+    return True, f"installed APK on {len(online)} device, adb reverse empty"
+
+
+def _qualify_core_endpoints() -> None:
+    _run_shell(["docker", "exec", "callhelper-asterisk-core", "asterisk", "-rx", "pjsip qualify 1001"])
+    _run_shell(["docker", "exec", "callhelper-asterisk-core", "asterisk", "-rx", "pjsip qualify 1002"])
+    time.sleep(4.0)
+
+
+def check_hygiene_and_logs(check_adb_empty: bool = False) -> CheckResult:
     t0 = time.monotonic()
     issues: list[str] = []
 
@@ -163,15 +235,24 @@ def check_hygiene_and_logs() -> CheckResult:
     except Exception as exc:
         issues.append(f"trunk_status_err={exc}")
 
-    _, _, ast_logs = _run_shell(["docker", "logs", "callhelper-asterisk-core", "--since", "10m"])
+    # Full-lifetime log assertions (never masked by --since window)
+    _, _, ast_logs = _run_shell(["docker", "logs", "callhelper-asterisk-core"])
     ast_errs = ast_logs.count("This function requires a PJSIP channel")
     if ast_errs > 0:
         issues.append(f"ast_pjsip_errs={ast_errs}")
+    ast_remote_warns = ast_logs.count("Unknown or unavailable item requested: 'pjsip,remote_addr'")
+    if ast_remote_warns > 0:
+        issues.append(f"ast_remote_addr_warns={ast_remote_warns}")
 
     _, _, kam_logs = _run_shell(["docker", "logs", "callhelper-kamailio"])
     kam_errs = kam_logs.count("could not create Via header")
     if kam_errs > 0:
         issues.append(f"kam_via_errs={kam_errs}")
+
+    if check_adb_empty:
+        ok_rev, _, out_rev = _run_shell(["adb", "reverse", "--list"])
+        if not ok_rev or out_rev.strip():
+            issues.append(f"adb_reverse={out_rev.strip()[:30]}")
 
     ok_ls, _, out_ls = _run_shell(["git", "ls-files"])
     bad_ext = (".env", ".pem", ".key", ".apk", ".keystore", "google-services.json")
@@ -183,7 +264,7 @@ def check_hygiene_and_logs() -> CheckResult:
         issues.append(f"secrets={leaked[:3]}")
 
     ok = len(issues) == 0
-    summary = "0 ch, 0 stuck, mock, ast_err=0, kam_via=0, secrets clean" if ok else "; ".join(issues)
+    summary = "0 ch, 0 stuck, mock, ast_err=0, ast_warn=0, kam_via=0, secrets clean" if ok else "; ".join(issues)
     return CheckResult("18. Hygiene, Logs & Secrets", ok, time.monotonic() - t0, summary[:90])
 
 
@@ -199,6 +280,7 @@ def _android_env() -> dict[str, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Call_Helper Master Regression Verifier")
     parser.add_argument("--mode", choices=("fast", "full"), default="fast")
+    parser.add_argument("--with-android", action="store_true", help="Install debug APK and run live Android hardware checks")
     args = parser.parse_args()
 
     results: list[CheckResult] = []
@@ -214,20 +296,43 @@ def main() -> int:
         ("8. Offline LAN 2-Browser Call", ["node", "offline-lan/test_lan_webrtc.mjs"], REPO_ROOT, None),
         ("9. Web-Dialer ESLint & TSC", ["sh", "-c", "npx eslint . && npx tsc --noEmit"], REPO_ROOT / "web-dialer", None),
         ("10. Web-Dialer npm audit", ["npm", "audit", "--omit=dev", "--audit-level=high"], REPO_ROOT / "web-dialer", None),
-        ("11. Android Lint & Debug APK", ["./gradlew", "lintDebug", "assembleDebug", "--quiet"], REPO_ROOT / "mobile-app/android", _android_env()),
+        ("11. Android Unit Tests, Lint & APK", ["./gradlew", "testDebugUnitTest", "lintDebug", "assembleDebug", "--quiet"], REPO_ROOT / "mobile-app/android", _android_env()),
         ("12. WebRTC 2-Browser Call (7/7)", ["node", "web-dialer/scripts/webrtc-call-test.mjs"], REPO_ROOT, None),
         ("13. Gate 9 Compliance UI", ["node", "web-dialer/scripts/test-gate9-compliance-ui.mjs"], REPO_ROOT, None),
         ("14. Gate 8 ARI 10-Trial", ["python3", "infra/scripts/test_gate8_ari_rescue_trials.py"], REPO_ROOT, None),
     ]
     for name, cmd, cwd, env in simple_checks:
         if name.startswith("12."):
-            _run_shell(["docker", "exec", "callhelper-asterisk-core", "asterisk", "-rx", "pjsip qualify 1001"])
-            _run_shell(["docker", "exec", "callhelper-asterisk-core", "asterisk", "-rx", "pjsip qualify 1002"])
-            time.sleep(4.0)
+            _qualify_core_endpoints()
         ok, dt, out = _run_shell(cmd, cwd=cwd, env=env)
         results.append(CheckResult(name, ok, dt, _tail_line(out, "ok" if ok else "failed")))
 
     results.append(check_worm_cli())
+    results.append(check_metrics_endpoint())
+
+    if args.with_android:
+        t0 = time.monotonic()
+        ok_adb, msg_adb = _check_adb_device_and_install()
+        results.append(CheckResult("A0. Android APK Install (zero rev)", ok_adb, time.monotonic() - t0, msg_adb[:90]))
+        if ok_adb:
+            android_checks = [
+                ("A1. Gate 6 Offline LAN (HW)", ["node", "mobile-app/scripts/test-gate6-offline-lan.mjs"]),
+                ("A2. Phase 10 Lock-Screen Ring (HW)", ["node", "mobile-app/scripts/test-android-apk-locked-ring.mjs"]),
+                ("A3. Gate 5/7 Resilience & FSM (HW)", ["node", "mobile-app/scripts/test-gate5-android-resilience.mjs"]),
+                ("A4. Gate 8 ARI Rescue (HW)", ["node", "web-dialer/scripts/test-gate8-ari-rescue.mjs"]),
+            ]
+            for name, cmd in android_checks:
+                _qualify_core_endpoints()
+                ok, dt, out = _run_shell(cmd, cwd=REPO_ROOT, timeout=240)
+                results.append(CheckResult(name, ok, dt, _tail_line(out, "ok" if ok else "failed")))
+        else:
+            for name in (
+                "A1. Gate 6 Offline LAN (HW)",
+                "A2. Phase 10 Lock-Screen Ring (HW)",
+                "A3. Gate 5/7 Resilience & FSM (HW)",
+                "A4. Gate 8 ARI Rescue (HW)",
+            ):
+                results.append(CheckResult(name, False, 0.0, "skipped: A0 failed"))
 
     if args.mode == "full":
         for name, cmd in [
@@ -237,7 +342,7 @@ def main() -> int:
             ok, dt, out = _run_shell(cmd, cwd=REPO_ROOT, timeout=300)
             results.append(CheckResult(name, ok, dt, _tail_line(out, "ok" if ok else "failed")))
 
-    results.append(check_hygiene_and_logs())
+    results.append(check_hygiene_and_logs(check_adb_empty=args.with_android))
 
     print("\n| Check | Status | Time | Summary |")
     print("|---|---|---|---|")

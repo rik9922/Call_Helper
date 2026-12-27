@@ -131,5 +131,5 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build & lint APK without mkcert installed
-        run: ./gradlew lintDebug assembleDebug --no-daemon
+      - name: Run unit tests, lint & build APK without mkcert installed
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug --no-daemon

@@ -74,6 +74,10 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -113,4 +117,8 @@ dependencies {
 
     // Gate 4 (DEF-08): Google Tink Ed25519 compatible across Android API 26-36 (Apache 2.0)
     implementation("com.google.crypto.tink:tink-android:1.15.0")
+
+    // JVM unit tests (no emulator required)
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
