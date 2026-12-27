@@ -1,0 +1,28 @@
+=== EV-02: DEF-01 (Global Pool Cross-Account Leak) & DEF-02 (ENUM Auth Mismatch) ===
+Timestamp UTC: 2026-12-27T06:07:37Z
+
+[Login 1002] HTTP 200
+
+--- DEF-01: GET http://127.0.0.1:8000/api/v1/numbers/pool (as user 1002) ---
+HTTP Status: 200
+Summary: {'available': 6, 'active': 6}
+Returned rows:
+  {"account_code": "1001", "number_e164": "+918000001001", "number_type": "virtual_did", "pool_status": "active", "is_default_cli": true, "label": "Primary Virtual CLI", "last_used_at": "2026-12-27T04:40:14.018556Z"}
+  {"account_code": "1002", "number_e164": "+918000001002", "number_type": "virtual_did", "pool_status": "active", "is_default_cli": true, "label": "Primary Virtual CLI", "last_used_at": "2026-12-26T15:33:31.797536Z"}
+  {"account_code": "1003", "number_e164": "+918000001003", "number_type": "virtual_did", "pool_status": "active", "is_default_cli": true, "label": "Primary Virtual CLI", "last_used_at": "2026-12-26T12:40:53.876843Z"}
+  {"account_code": "1001", "number_e164": "1001", "number_type": "internal_ip", "pool_status": "active", "is_default_cli": false, "label": "Internal IP", "last_used_at": "2026-12-26T13:15:37.165832Z"}
+  {"account_code": "1002", "number_e164": "1002", "number_type": "internal_ip", "pool_status": "active", "is_default_cli": false, "label": "Internal IP", "last_used_at": "2026-12-26T13:40:33.779716Z"}
+  {"account_code": "1003", "number_e164": "1003", "number_type": "internal_ip", "pool_status": "active", "is_default_cli": false, "label": "Internal IP", "last_used_at": "2026-12-26T12:40:53.876843Z"}
+  {"account_code": null, "number_e164": "+918000000001", "number_type": "virtual_did", "pool_status": "available", "is_default_cli": false, "label": "Pool DID #1", "last_used_at": null}
+  {"account_code": null, "number_e164": "+918000000002", "number_type": "virtual_did", "pool_status": "available", "is_default_cli": false, "label": "Pool DID #2", "last_used_at": null}
+  {"account_code": null, "number_e164": "+918000000003", "number_type": "virtual_did", "pool_status": "available", "is_default_cli": false, "label": "Pool DID #3", "last_used_at": null}
+  {"account_code": null, "number_e164": "+918000000004", "number_type": "virtual_did", "pool_status": "available", "is_default_cli": false, "label": "Pool DID #4", "last_used_at": null}
+  {"account_code": null, "number_e164": "+918000000005", "number_type": "virtual_did", "pool_status": "available", "is_default_cli": false, "label": "Pool DID #5", "last_used_at": null}
+  {"account_code": null, "number_e164": "+918000001011", "number_type": "virtual_did", "pool_status": "available", "is_default_cli": false, "label": "Secondary Business CLI", "last_used_at": "2026-12-26T13:15:07.602776Z"}
+EXPOSED_OTHER_ACCOUNTS=['1001', '1003']
+VERDICT: REPRODUCED (FAIL — cross-account data exposure)
+
+--- DEF-02: POST /api/v1/enum (as browser JWT user 1002) ---
+Direct control-api (127.0.0.1:8000): HTTP 401 | body={"detail":"Missing or invalid internal API token"}
+Via Next.js proxy (localhost:3000): HTTP 401 | body={"detail":"Missing or invalid internal API token"}
+VERDICT: REPRODUCED (FAIL — UI submits browser JWT to X-Internal-Token endpoint)

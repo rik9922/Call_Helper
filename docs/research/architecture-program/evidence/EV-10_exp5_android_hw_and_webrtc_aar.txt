@@ -1,0 +1,62 @@
+=== EXP-5: Real POCO F4 5G Wireless Capabilities & WebRTC Android AAR Inspection ===
+Timestamp UTC: 2026-12-27T06:13:09Z
+ADB_SERIAL=c68eec8e
+Model: 22021211RI
+Android Release: 14
+SDK: 34
+SIM State: ABSENT,ABSENT
+
+--- Relevant Hardware Features (pm list features) ---
+feature:android.hardware.bluetooth
+feature:android.hardware.bluetooth_le
+feature:android.hardware.hardware_keystore=41
+feature:android.hardware.telephony
+feature:android.hardware.telephony.cdma
+feature:android.hardware.telephony.gsm
+feature:android.hardware.telephony.ims
+feature:android.hardware.wifi
+feature:android.hardware.wifi.direct
+feature:android.hardware.wifi.passpoint
+
+--- Wi-Fi Aware Service Check ---
+Can't find service: wifiaware
+
+--- Wi-Fi Direct (P2P) Service Summary ---
+WifiP2pService:
+ rec[0]: time=12-26 17:40:36.966 processed=DefaultState org=P2pDisabledState dest=<null> what=BLOCK_DISCOVERY sender=android(1000)
+ rec[1]: time=12-26 18:58:20.231 processed=DefaultState org=P2pDisabledState dest=<null> what=DISABLE_P2P sender=null(-1)
+ rec[2]: time=12-26 18:58:20.237 processed=DefaultState org=P2pDisabledState dest=<null> what=DISABLE_P2P sender=null(-1)
+ rec[3]: time=12-26 18:58:20.247 processed=DefaultState org=P2pDisabledState dest=<null> what=WifiP2pManager.SET_WFD_INFO sender=android(1000)
+ rec[4]: time=12-26 18:58:20.608 processed=DefaultState org=P2pDisabledState dest=<null> what=BLOCK_DISCOVERY sender=android(1000)
+ rec[5]: time=12-26 18:58:22.387 processed=DefaultState org=P2pDisabledState dest=<null> what=DISABLE_P2P sender=null(-1)
+ rec[6]: time=12-26 18:58:22.611 processed=DefaultState org=P2pDisabledState dest=<null> what=WifiP2pManager.SET_WFD_INFO sender=android(1000)
+ rec[7]: time=12-26 18:58:25.016 processed=DefaultState org=P2pDisabledState dest=<null> what=BLOCK_DISCOVERY sender=android(1000)
+ rec[8]: time=12-26 18:58:25.179 processed=DefaultState org=P2pDisabledState dest=<null> what=BLOCK_DISCOVERY sender=android(1000)
+ rec[9]: time=12-26 18:58:27.386 processed=DefaultState org=P2pDisabledState dest=<null> what=BLOCK_DISCOVERY sender=android(1000)
+ rec[10]: time=12-26 19:01:35.344 processed=DefaultState org=P2pDisabledState dest=<null> what=DISABLE_P2P sender=null(-1)
+ rec[11]: time=12-26 19:01:35.350 processed=DefaultState org=P2pDisabledState dest=<null> what=DISABLE_P2P sender=null(-1)
+ rec[12]: time=12-26 19:01:35.365 processed=DefaultState org=P2pDisabledState dest=<null> what=WifiP2pManager.SET_WFD_INFO sender=android(1000)
+ rec[13]: time=12-26 19:01:35.691 processed=DefaultState org=P2pDisabledState dest=<null> what=BLOCK_DISCOVERY sender=android(1000)
+ rec[14]: time=12-26 19:01:37.470 processed=DefaultState org=P2pDisabledState dest=<null> what=DISABLE_P2P sender=null(-1)
+ rec[15]: time=12-26 19:01:37.675 processed=DefaultState org=P2pDisabledState dest=<null> what=WifiP2pManager.SET_WFD_INFO sender=android(1000)
+ rec[16]: time=12-26 19:01:40.087 processed=DefaultState org=P2pDisabledState dest=<null> what=BLOCK_DISCOVERY sender=android(1000)
+ rec[17]: time=12-26 19:01:40.174 processed=DefaultState org=P2pDisabledState dest=<null> what=BLOCK_DISCOVERY sender=android(1000)
+ rec[18]: time=12-26 19:01:42.313 processed=DefaultState org=P2pDisabledState dest=<null> what=BLOCK_DISCOVERY sender=android(1000)
+
+--- Cached WebRTC SDK AAR (io.github.webrtc-sdk:android:150.7871.10) ---
+AAR=/Users/ritik/.gradle/caches/modules-2/files-2.1/io.github.webrtc-sdk/android/150.7871.10/5c6086a978c28295ddd20dd307c73d8b71fed4ce/android-150.7871.10.aar
+  org/webrtc/NetworkMonitor$1.class
+  org/webrtc/NetworkMonitor$2.class
+  org/webrtc/NetworkMonitor$InstanceHolder.class
+  org/webrtc/NetworkMonitor$NetworkObserver.class
+  org/webrtc/NetworkMonitor.class
+  org/webrtc/NetworkMonitorAutoDetect$ConnectivityManagerDelegate.class
+  org/webrtc/NetworkMonitorAutoDetect$NetworkState.class
+  org/webrtc/NetworkMonitorAutoDetect$SimpleNetworkCallback.class
+  org/webrtc/NetworkMonitorAutoDetect$WifiDirectManagerDelegate.class
+  org/webrtc/NetworkMonitorAutoDetect$WifiManagerDelegate.class
+  org/webrtc/NetworkMonitorAutoDetect.class
+  org/webrtc/PeerConnection$ContinualGatheringPolicy.class
+  org/webrtc/PeerConnection$IceTransportsType.class
+  org/webrtc/PeerConnection$RTCConfiguration.class
+  org/webrtc/PeerConnection.class

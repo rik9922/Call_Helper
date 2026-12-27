@@ -1,0 +1,14 @@
+ Container callhelper-postgres Running 
+ Container callhelper-postgres Waiting 
+ Container callhelper-postgres Healthy 
+ Container infra-control-api-test-run-2ce37b7640fb Creating 
+ Container infra-control-api-test-run-2ce37b7640fb Created 
+=== EXP-6: Atomic PostgreSQL PSTN Budget Reservation PoC ===
+Timestamp UTC: 2026-12-27T06:14:07Z
+Verified isolated DB: callhelper_test
+CONCURRENT_THREADS=20 | ALLOWED=1 | BLOCKED=19
+MAX_EXPOSURE=60s vs DAILY_BUDGET=60s (OVERSPEND=0s)
+Sample allowed: [('exp6-atomic-83759869-16', True, 0, 60)]
+Sample blocked: [('exp6-atomic-83759869-0', False, 60, 60), ('exp6-atomic-83759869-1', False, 60, 60)]
+EXP6_OVERALL=PASS
+Cleanup: deleted temporary exp6-atomic-* rows from callhelper_test.

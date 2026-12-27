@@ -1,0 +1,7 @@
+=== EXP-1: Ed25519-Signed Offline LAN WebRTC + MITM/Replay Rejection ===
+Timestamp UTC: 2026-12-27T06:14:07Z
+[PASS] 1. Legitimate signed LAN call: connect=36.4ms ice=(completed,completed) dtls=(connected,connected) alice_tx/rx=(151,151) bob_tx/rx=(151,151) peakRms=(2026.0,2032.7)
+[PASS] 2. MITM SDP fingerprint tamper: HTTP 403 body={'error': 'DTLS_FINGERPRINT_MISMATCH'}
+[PASS] 3. Nonce replay attack: HTTP 403 body={'error': 'NONCE_REPLAY'}
+[PASS] 4. Unsigned/forged peer offer: HTTP 403 body={'error': 'MISSING_OR_INVALID_SIGNATURE'}
+EXP1_OVERALL=PASS

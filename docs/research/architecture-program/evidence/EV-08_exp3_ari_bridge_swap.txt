@@ -1,0 +1,51 @@
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:105: DeprecationWarning: BasicAuth is deprecated and will be removed in aiohttp 4.0; use aiohttp.encode_basic_auth() with headers={'Authorization': ...} instead
+  auth = BasicAuth(ari_user, ari_pass)
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:70: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+  async with session.get(f"{base}/ari/asterisk/info", auth=auth) as r:
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:151: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+  async with session.post(f"{base}/ari/bridges", params={"type": "mixing", "name": "exp3-br"}, auth=auth) as r:
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:157: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+  async with session.post(
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:163: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+  async with session.post(
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:172: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+  async with session.post(f"{base}/ari/bridges/{br_id}/addChannel", params={"channel": f"{leg_ids['legA']},{leg_ids['legB']}"}, auth=auth) as r:
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:181: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+  async with session.delete(f"{base}/ari/channels/{leg_ids['legB']}", auth=auth) as r:
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:186: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+  async with session.post(f"{base}/ari/bridges/{br_id}/play", params={"media": "tone:ring"}, auth=auth) as r:
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:191: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+  async with session.post(
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:200: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+  async with session.post(f"{base}/ari/bridges/{br_id}/addChannel", params={"channel": leg_ids["legC"]}, auth=auth) as r:
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:206: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+  async with session.get(f"{base}/ari/bridges/{br_id}", auth=auth) as r:
+/Users/ritik/Documents/Caller/docs/research/architecture-program/poc/exp3_ari_bridge_swap.py:208: DeprecationWarning: The 'auth' parameter is deprecated and will be removed in v4; pass headers={'Authorization': aiohttp.encode_basic_auth(login, password)} instead
+  async with session.get(f"{base}/ari/channels/{leg_ids['legA']}", auth=auth) as r:
+=== EXP-3: Asterisk 22.12.0 ARI Stasis Mid-Call Bridge-Swap Rescue ===
+Timestamp UTC: 2026-12-27T06:13:23Z
+[PASS] Ephemeral Asterisk 22.12.0 ARI ready on 127.0.0.1:18088
+[PASS] Created mixing bridge id=f8836f3d-0a86-4b74-a734-f3d80ed42b92
+[PASS] Initial bridge active: legA=exp3-legA <-> legB=exp3-legB
+[PASS] Bridge rescue complete: legA_state=Up legA_destroyed=False final_bridge_channels=['exp3-legA', 'exp3-legC']
+[METRICS] local_control_only (no PSTN ring delay): legB_kill->hold_tone=2.9ms | legB_kill->legC_stasis=4.1ms | legB_kill->legC_bridged=6.4ms
+[NOTE] Real PSTN rescue adds RTP silence detection (~2-4s) + carrier ring/answer latency (~3-6s) => ~5-10s total audible hold gap (zero-drop rescue, NOT seamless handover).
+[EVENTS] Recorded 16 ARI lifecycle events:
+  {"t": 36750878.0, "type": "ChannelStateChange", "chan": "exp3-legA;2", "state": "Up", "args": []}
+  {"t": 36750878.0, "type": "ChannelStateChange", "chan": "exp3-legA", "state": "Up", "args": []}
+  {"t": 36750878.3, "type": "StasisStart", "chan": "exp3-legA", "state": "Up", "args": ["legA"]}
+  {"t": 36750878.5, "type": "ChannelStateChange", "chan": "exp3-legB;2", "state": "Up", "args": []}
+  {"t": 36750878.5, "type": "ChannelStateChange", "chan": "exp3-legB", "state": "Up", "args": []}
+  {"t": 36750878.5, "type": "StasisStart", "chan": "exp3-legB", "state": "Up", "args": ["legB"]}
+  {"t": 36750878.9, "type": "ChannelEnteredBridge", "chan": "exp3-legA", "state": "Up", "args": []}
+  {"t": 36750879.1, "type": "ChannelEnteredBridge", "chan": "exp3-legB", "state": "Up", "args": []}
+  {"t": 36752881.7, "type": "ChannelLeftBridge", "chan": "exp3-legB", "state": "Up", "args": []}
+  {"t": 36752882.0, "type": "ChannelDestroyed", "chan": "exp3-legB", "state": "Up", "args": []}
+  {"t": 36752882.0, "type": "ChannelDestroyed", "chan": "exp3-legB;2", "state": "Up", "args": []}
+  {"t": 36752883.2, "type": "PlaybackStarted", "chan": "", "state": null, "args": []}
+  {"t": 36752884.2, "type": "ChannelStateChange", "chan": "exp3-legC;2", "state": "Up", "args": []}
+  {"t": 36752884.2, "type": "ChannelStateChange", "chan": "exp3-legC", "state": "Up", "args": []}
+  {"t": 36752884.4, "type": "StasisStart", "chan": "exp3-legC", "state": "Up", "args": ["legC"]}
+  {"t": 36752886.6, "type": "ChannelEnteredBridge", "chan": "exp3-legC", "state": "Up", "args": []}
+[CLEANUP] 0 active channels
+EXP3_OVERALL=PASS

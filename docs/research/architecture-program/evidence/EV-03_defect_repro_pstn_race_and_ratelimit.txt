@@ -1,0 +1,25 @@
+=== EV-03: DEF-03 (PSTN Budget Concurrency Race) & DEF-04 (Process-Local Rate Limiting) ===
+Timestamp UTC: 2026-12-27T06:08:05Z
+Target DB: callhelper_test (isolated test DB; live callhelper untouched)
+
+ Container callhelper-postgres Running 
+ Container callhelper-postgres Waiting 
+ Container callhelper-postgres Healthy 
+ Container infra-control-api-test-run-0c5ea117c8b5 Creating 
+ Container infra-control-api-test-run-0c5ea117c8b5 Created 
+Verified isolated DB: callhelper_test
+
+--- DEF-03: 5 Concurrent Calls vs 60s Daily Budget (max_call_seconds=60) ---
+  ('repro-race-beca5c5c-0', 'ROUTE_REAL_PSTN', 60, None)
+  ('repro-race-beca5c5c-1', 'ROUTE_REAL_PSTN', 60, None)
+  ('repro-race-beca5c5c-2', 'ROUTE_REAL_PSTN', 60, None)
+  ('repro-race-beca5c5c-3', 'ROUTE_REAL_PSTN', 60, None)
+  ('repro-race-beca5c5c-4', 'ROUTE_REAL_PSTN', 60, None)
+CONCURRENT_ALLOWED=5/5 | MAX_POTENTIAL_EXPOSURE=300s vs BUDGET=60s
+VERDICT: REPRODUCED (FAIL — budget race allows 5x concurrent overspend)
+Cleanup: deleted temporary repro-race-* rows from callhelper_test.
+
+--- DEF-04: Two Independent Limiter Instances (Simulating Uvicorn --workers 2) ---
+Outcomes: 1(A):ALLOWED, 2(B):ALLOWED, 3(A):ALLOWED, 4(B):ALLOWED, 5(A):ALLOWED, 6(B):ALLOWED, 7(A):ALLOWED, 8(B):ALLOWED, 9(A):ALLOWED, 10(B):ALLOWED, 11(A):HTTP_429, 12(B):HTTP_429
+ALLOWED_BEFORE_429=10 (expected <=5 globally, got 10 across 2 workers)
+VERDICT: REPRODUCED (FAIL — process-local limiter multiplies threshold by worker count)

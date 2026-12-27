@@ -1,0 +1,139 @@
+=== EV-01: Repository Baseline & Technology Inventory ===
+Timestamp UTC: 2026-12-27T06:07:36Z
+HEAD: 561148ac5bdb6ada951fc4825768ce53974f252a
+Short HEAD: 561148a
+Branch: main
+Diff vs 561148a:
+
+=== Tracked File Counts by Top-Level Dir ===
+   3 .
+   5 .agents
+  20 control-api
+   9 docs
+  51 infra
+  31 mobile-app
+   3 offline-lan
+  35 web-dialer
+Total tracked files: 157
+
+=== GitHub Workflows ===
+ls: .github/workflows: No such file or directory
+
+=== Docker Compose Status ===
+NAME                       IMAGE                                    COMMAND                  SERVICE                 CREATED        STATUS                  PORTS
+callhelper-asterisk-core   infra-asterisk-core                      "/bin/sh /opt/callhe…"   asterisk-core           2 hours ago    Up 2 hours (healthy)    127.0.0.1:8088->8088/tcp, 0.0.0.0:8089->8089/tcp, [::]:8089->8089/tcp, 0.0.0.0:10000-10099->10000-10099/udp, [::]:10000-10099->10000-10099/udp, 127.0.0.1:15060->5060/udp
+callhelper-control-api     infra-control-api                        "uvicorn app.main:ap…"   control-api             2 hours ago    Up 2 hours (healthy)    127.0.0.1:8000->8000/tcp
+callhelper-coturn          coturn/coturn:4.19.2-debian              "/bin/sh /etc/coturn…"   coturn                  15 hours ago   Up 15 hours (healthy)   0.0.0.0:3478->3478/tcp, [::]:3478->3478/tcp, 0.0.0.0:3478->3478/udp, [::]:3478->3478/udp, 0.0.0.0:5349->5349/tcp, 0.0.0.0:49160-49200->49160-49200/udp, [::]:5349->5349/tcp, [::]:49160-49200->49160-49200/udp, 5349/udp
+callhelper-kamailio        ghcr.io/kamailio/kamailio:6.1.6-trixie   "/bin/sh -c 'kamaili…"   kamailio                2 hours ago    Up 2 hours (healthy)    127.0.0.1:5060->5060/tcp, 0.0.0.0:5061->5061/tcp, [::]:5061->5061/tcp, 127.0.0.1:8080->8080/tcp, 127.0.0.1:5060->5060/udp, 0.0.0.0:8443->8443/tcp, [::]:8443->8443/tcp
+callhelper-mock-carrier    andrius/asterisk:22.12.0_debian-trixie   "/bin/sh /opt/callhe…"   asterisk-mock-carrier   16 hours ago   Up 15 hours (healthy)   0.0.0.0:10200-10299->10200-10299/udp, [::]:10200-10299->10200-10299/udp, 127.0.0.1:25060->5060/udp
+callhelper-peer-voip       andrius/asterisk:22.12.0_debian-trixie   "/bin/sh /opt/callhe…"   asterisk-peer-voip      16 hours ago   Up 15 hours (healthy)   0.0.0.0:10300-10399->10300-10399/udp, [::]:10300-10399->10300-10399/udp, 127.0.0.1:26060->5060/udp
+callhelper-postgres        postgres:16-alpine                       "docker-entrypoint.s…"   postgres                17 hours ago   Up 17 hours (healthy)   127.0.0.1:5432->5432/tcp
+
+=== Asterisk & PJProject Versions + RFC 8760 Digest Support ===
+Asterisk 22.12.0 built by root @ buildkitsandbox on a aarch64 running Linux on 2026-12-25 10:07:53 UTC
+PJPROJECT version currently running against: 2.17
+PJSIP_AUTH_ALLOW_MULTIPLE_AUTH_HEADER              : 0
+PJSIP_AUTH_AUTO_SEND_NEXT                          : 0
+PJSIP_AUTH_CACHED_POOL_MAX_SIZE                    : 20480
+PJSIP_AUTH_CNONCE_USE_DIGITS_ONLY                  : 1
+PJSIP_AUTH_HEADER_CACHING                          : 0
+PJSIP_AUTH_QOP_SUPPORT                             : 1
+PJ_VERSION                : 2.17
+Supported Digest Algorithms (IANA name/OpenSSL name): MD5/MD5, SHA-256/SHA256, SHA-512-256/SHA512-256
+objects to use a single auth object. See the [1;34m'auth_type'[1;36m config option for
+auth_type                 -- Authentication type                                                                                                     
+password                  -- Plain text password used for authentication.                                                                            
+password_digest           -- One or more pre-computed hashes used for authentication.                                                                
+md5_cred                  -- MD5 Hash used for authentication. (deprecated)                                                                          
+supported_algorithms_uac  -- Comma separated list of algorithms to support when this auth is used as a UAC                                           
+supported_algorithms_uas  -- Comma separated list of algorithms to support when this auth is used as a UAS                                           
+
+=== SIP.js 0.21.2 Digest Algorithm Support ===
+        this.algorithm = challenge.algorithm;
+        this.realm = challenge.realm;
+        this.nonce = challenge.nonce;
+        this.opaque = challenge.opaque;
+        this.stale = challenge.stale;
+        if (this.algorithm) {
+            if (this.algorithm !== "MD5") {
+                this.logger.warn("challenge with Digest algorithm different than 'MD5', authentication aborted");
+                return false;
+            }
+        }
+        else {
+            this.algorithm = "MD5";
+        }
+        if (!this.realm) {
+            this.logger.warn("challenge without Digest realm, authentication aborted");
+
+=== Postgres Tables & Key Schemas ===
+                 List of relations
+ Schema |         Name         | Type  |   Owner    
+--------+----------------------+-------+------------
+ public | auth_challenges      | table | callhelper
+ public | call_detail_records  | table | callhelper
+ public | device_push_tokens   | table | callhelper
+ public | guest_call_links     | table | callhelper
+ public | mock_carrier_numbers | table | callhelper
+ public | private_enum_records | table | callhelper
+ public | ps_aors              | table | callhelper
+ public | ps_auths             | table | callhelper
+ public | ps_endpoint_id_ips   | table | callhelper
+ public | ps_endpoints         | table | callhelper
+ public | subscribers          | table | callhelper
+ public | virtual_numbers      | table | callhelper
+(12 rows)
+
+                                      Table "public.ps_auths"
+  Column   |          Type          | Collation | Nullable |                Default                
+-----------+------------------------+-----------+----------+---------------------------------------
+ id        | character varying(64)  |           | not null | 
+ auth_type | character varying(16)  |           | not null | 'md5'::character varying
+ password  | character varying(128) |           |          | 
+ username  | character varying(64)  |           | not null | 
+ realm     | character varying(128) |           |          | 'callhelper.local'::character varying
+ md5_cred  | character varying(64)  |           |          | 
+Indexes:
+    "ps_auths_pkey" PRIMARY KEY, btree (id)
+
+                                 Table "public.call_detail_records"
+       Column       |           Type           | Collation | Nullable |           Default            
+--------------------+--------------------------+-----------+----------+------------------------------
+ id                 | bigint                   |           | not null | generated always as identity
+ call_id            | text                     |           | not null | 
+ caller_account     | text                     |           |          | 
+ caller_cli         | text                     |           | not null | 
+ callee_raw         | text                     |           | not null | 
+ callee_normalized  | text                     |           | not null | 
+ route_decision     | text                     |           | not null | 
+ sip_target         | text                     |           | not null | 
+ cost_per_min_inr   | numeric(10,4)            |           | not null | 0.0000
+ estimated_cost_inr | numeric(10,4)            |           | not null | 0.0000
+ disposition        | text                     |           | not null | 'ROUTED'::text
+ duration_sec       | integer                  |           | not null | 0
+ billsec            | integer                  |           | not null | 0
+ started_at         | timestamp with time zone |           | not null | now()
+ ended_at           | timestamp with time zone |           |          | 
+ metadata           | jsonb                    |           | not null | '{}'::jsonb
+ attempted_route    | text                     |           |          | 
+ final_route        | text                     |           |          | 
+ failover_reason    | text                     |           |          | 
+ failover_ms        | integer                  |           |          | 
+Indexes:
+    "call_detail_records_pkey" PRIMARY KEY, btree (id)
+    "idx_call_detail_records_call_id" btree (call_id)
+    "idx_call_detail_records_final_route" btree (final_route)
+    "idx_call_detail_records_real_pstn_day" btree (started_at DESC) WHERE COALESCE(final_route, route_decision) = 'ROUTE_REAL_PSTN'::text
+    "idx_call_detail_records_route_decision" btree (route_decision)
+    "idx_call_detail_records_started_at" btree (started_at DESC)
+Check constraints:
+    "call_detail_records_attempted_route_check" CHECK (attempted_route IS NULL OR (attempted_route = ANY (ARRAY['ROUTE_FREE_IP'::text, 'ROUTE_MOCK_CARRIER'::text, 'ROUTE_FAILOVER_CARRIER'::text, 'ROUTE_GUEST_WEB_IP'::text, 'ROUTE_REAL_PSTN'::text, 'ROUTE_BLOCKED_PSTN'::text])))
+    "call_detail_records_billsec_check" CHECK (billsec >= 0)
+    "call_detail_records_cost_per_min_inr_check" CHECK (cost_per_min_inr >= 0::numeric)
+    "call_detail_records_disposition_check" CHECK (disposition = ANY (ARRAY['ROUTED'::text, 'ANSWERED'::text, 'NO_ANSWER'::text, 'BUSY'::text, 'FAILED'::text]))
+    "call_detail_records_duration_sec_check" CHECK (duration_sec >= 0)
+    "call_detail_records_estimated_cost_inr_check" CHECK (estimated_cost_inr >= 0::numeric)
+    "call_detail_records_failover_ms_check" CHECK (failover_ms IS NULL OR failover_ms >= 0)
+    "call_detail_records_final_route_check" CHECK (final_route IS NULL OR (final_route = ANY (ARRAY['ROUTE_FREE_IP'::text, 'ROUTE_MOCK_CARRIER'::text, 'ROUTE_FAILOVER_CARRIER'::text, 'ROUTE_GUEST_WEB_IP'::text, 'ROUTE_REAL_PSTN'::text, 'ROUTE_BLOCKED_PSTN'::text])))
+    "call_detail_records_route_decision_check" CHECK (route_decision = ANY (ARRAY['ROUTE_FREE_IP'::text, 'ROUTE_MOCK_CARRIER'::text, 'ROUTE_FAILOVER_CARRIER'::text, 'ROUTE_GUEST_WEB_IP'::text, 'ROUTE_REAL_PSTN'::text, 'ROUTE_BLOCKED_PSTN'::text]))
+

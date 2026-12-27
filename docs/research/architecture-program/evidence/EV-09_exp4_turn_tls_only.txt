@@ -1,0 +1,66 @@
+=== EXP-4: Strict UDP-Blocked TURN-over-TLS (:5349/tcp) ===
+Timestamp UTC: 2026-12-27T06:13:23.225Z
+TURN URL: turns:192.168.1.38:5349?transport=tcp
+Result: {
+  "connectMs": 127,
+  "s1": {
+    "iceState": "connected",
+    "codec": "audio/opus",
+    "tx": 160,
+    "rx": 160,
+    "lost": 0,
+    "jitterMs": 0,
+    "rttMs": 2,
+    "localType": "relay",
+    "localProto": "udp",
+    "relayProto": "tls",
+    "remoteType": "relay"
+  },
+  "s2": {
+    "iceState": "connected",
+    "codec": "audio/opus",
+    "tx": 160,
+    "rx": 160,
+    "lost": 0,
+    "jitterMs": 0,
+    "rttMs": 2,
+    "localType": "relay",
+    "localProto": "udp",
+    "relayProto": "tls",
+    "remoteType": "relay"
+  },
+  "cands1": [
+    {
+      "type": "relay",
+      "protocol": "udp",
+      "relayProtocol": "tls"
+    }
+  ],
+  "cands2": [
+    {
+      "type": "relay",
+      "protocol": "udp",
+      "relayProtocol": "tls"
+    }
+  ]
+}
+VERDICT: PASS
+
+=== Coturn TLS Log Evidence (last 2m) ===
+Matching lines: 89
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO closed (2nd stage), user <> realm <callhelper.local> origin <>, local 0.0.0.0:5349, remote 172.28.0.1:64024, reason: TLS/TCP socket buffer operation error (callback) (session 006000000000000003)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO socket disconnected: 172.28.0.1:64072 (TLS/TCP socket, session 002000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO usage: realm=<callhelper.local>, username=<>, rp=0, rb=0, sp=0, sb=0 (session 002000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO peer usage: realm=<callhelper.local>, username=<>, rp=0, rb=0, sp=0, sb=0 (session 002000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO closed (2nd stage), user <> realm <callhelper.local> origin <>, local 0.0.0.0:5349, remote 172.28.0.1:64072, reason: TLS/TCP socket buffer operation error (callback) (session 002000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO allocation refreshed, realm=<callhelper.local>, username=<1798352303:exp4-bob>, lifetime=0, cipher=TLS_AES_256_GCM_SHA384, method=TLSv1.3 (session 009000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO realm <callhelper.local> user <1798352303:exp4-bob>: incoming packet REFRESH processed, success (session 009000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO socket disconnected: 172.28.0.1:64020 (TLS/TCP socket, session 009000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO usage: realm=<callhelper.local>, username=<1798352303:exp4-bob>, rp=231, rb=20341, sp=231, sb=20312 (session 009000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO peer usage: realm=<callhelper.local>, username=<1798352303:exp4-bob>, rp=227, rb=18722, sp=226, sb=19692 (session 009000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO closed (2nd stage), user <1798352303:exp4-bob> realm <callhelper.local> origin <>, local 0.0.0.0:5349, remote 172.28.0.1:64020, reason: TLS/TCP socket buffer operation error (callback) (session 009000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO socket disconnected: 172.28.0.1:64078 (TLS/TCP socket, session 008000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO usage: realm=<callhelper.local>, username=<>, rp=0, rb=0, sp=0, sb=0 (session 008000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO peer usage: realm=<callhelper.local>, username=<>, rp=0, rb=0, sp=0, sb=0 (session 008000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO allocation delete: realm=<callhelper.local>, username=<1798352303:exp4-bob> (session 009000000000000001)
+callhelper-coturn  | 2026-12-27T06:13:30.443+0000 INFO closed (2nd stage), user <> realm <callhelper.local> origin <>, local 0.0.0.0:5349, remote 172.28.0.1:64078, reason: TLS/TCP socket buffer operation error (callback) (session 008000000000000001)

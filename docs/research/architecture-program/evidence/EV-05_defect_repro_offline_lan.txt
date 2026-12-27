@@ -1,0 +1,8 @@
+=== EV-05: DEF-11 (ssl=False) & DEF-12 (Unauthenticated Spoofed /signal/offer) ===
+Timestamp UTC: 2026-12-27T06:07:37Z
+Static DEF-11 citation: offline-lan/lan_peer.py:849 uses TCPConnector(ssl=False)
+POST http://127.0.0.1:56876/signal/offer (unauthenticated spoofed identity) -> HTTP 200
+Answer keys: ['call_id', 'from_name', 'from_peer_id', 'ice_mode', 'sdp', 'type']
+Answer has SDP type=answer len=1851
+Answer from_peer_id=3ebfa8cab81aa097 from_name=victim-lan
+VERDICT: REPRODUCED (FAIL — accepted spoofed unauthenticated offer with 200 OK)

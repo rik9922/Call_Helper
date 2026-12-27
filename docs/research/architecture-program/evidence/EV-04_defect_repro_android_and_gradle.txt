@@ -1,0 +1,70 @@
+=== EV-04: Android, Gradle (mkcert), Ed25519 API Compat, Docs & CI Evidence ===
+Timestamp UTC: 2026-12-27T06:07:37Z
+
+--- DEF-15: mkcert absent from PATH (simulating clean checkout without callhelper_root_ca.pem) ---
+REPRODUCED FileNotFoundError (Java IOException equivalent at build.gradle.kts:19): [Errno 2] No such file or directory: 'mkcert'
+14-    val dest = file("src/main/res/raw/callhelper_root_ca.pem")
+15-    outputs.file(dest)
+16-    doLast {
+17-        if (!dest.exists()) {
+18-            dest.parentFile.mkdirs()
+19:            val proc = ProcessBuilder("mkcert", "-CAROOT").start()
+20-            val caRoot = proc.inputStream.bufferedReader().readText().trim()
+21-            proc.waitFor()
+22-            val src = file("$caRoot/rootCA.pem")
+23-            if (src.exists()) {
+24-                src.copyTo(dest, overwrite = true)
+
+--- DEF-06: SipWssClient.kt Missing CANCEL, REGISTER Refresh, Record-Route, Dynamic nc ---
+82:    private var pendingInviteCallId: String? = null
+142:        sb.append("Contact: $contactUri;expires=300\r\n")
+143:        sb.append("Allow: INVITE,ACK,CANCEL,BYE,OPTIONS\r\n")
+156:        pendingInviteCallId = callId
+185:        sb.append("Allow: INVITE,ACK,CANCEL,BYE,OPTIONS\r\n")
+216:        listener.onCallEnded(callId, "Declined")
+221:            pendingInviteCallId?.let { listener.onCallEnded(it, "Cancelled") }
+240:        listener.onCallEnded(endedId, "Hangup")
+283:                "BYE", "CANCEL" -> {
+287:                    listener.onCallEnded(callId, "Remote ${msg.method}")
+356:                    listener.onCallEnded(callId, "SIP $code")
+398:            val nc = "00000001"
+
+--- DEF-07: WebRtcAudioEngine.kt & CallForegroundService.kt Reconnect / ICE Restart Check ---
+ZERO_MATCHES (no NetworkCallback, restartIce, GATHER_CONTINUALLY, or bindSocket)
+
+--- DEF-08: minSdk=26 vs KeyPairGenerator.getInstance("Ed25519") (API 33+ Conscrypt) ---
+39:    compileSdk = 36
+43:        minSdk = 26
+44:        targetSdk = 34
+77-        }
+78-
+79:        val kpg = KeyPairGenerator.getInstance("Ed25519")
+80-        val kp = kpg.generateKeyPair()
+81-        val rawPub = extractRawPublicKey(kp.public.encoded)
+NOTE: No API 26-32 physical device or emulator attached; classified E1 static proof / API-32 runtime INCONCLUSIVE.
+
+--- DEF-09: Stale React Native / ConnectionService / CallKit Docs ---
+GEMINI.md:34:- `mobile-app/` — React Native client + native lock-screen calling module.
+mobile-app/README.md:3:React Native + TypeScript blueprint for **SIM-less, Wi-Fi-first native ringing** so a locked phone behaves like a cellular dialer without any SIM card or SMS OTP.
+mobile-app/README.md:9:| **Android** | High-priority **data-only** FCM message (`CallHelperFirebaseMessagingService.kt`) | Self-managed `ConnectionService` (`CallHelperConnectionService.kt`) + `TelecomManager.addNewIncomingCall()` |
+mobile-app/README.md:10:| **iOS** | **PushKit** VoIP push (`PushKitManager.swift`) | **CallKit** `CXProvider` (`CallKitManager.swift`) — reported synchronously per iOS 13+ rules |
+mobile-app/README.md:14:- `android/app/src/main/java/com/callhelper/telecom/CallHelperConnectionService.kt`
+mobile-app/README.md:17:- `ios/CallHelperTelecom/CallKitManager.swift` & `PushKitManager.swift`
+mobile-app/README.md:22:3. OS wakes app → native layer triggers **full-screen lock-screen ring** (`ConnectionService` / `CallKit`).
+mobile-app/README.md:23:4. App connects WSS (`wss://<host>:8089/ws`), registers, receives re-forked `INVITE`, and binds `react-native-webrtc` audio when the user taps **Answer**.
+docs/research/lab-viability-report.md:60:    A["SIM-less Caller (WebRTC / React Native / Linphone)"] --> B{"Internet & Router Check"}
+docs/research/lab-viability-report.md:78:    AC -.->|"Device Locked / Backgrounded"| PUSH["FCM Data-Only (Android ConnectionService) / PushKit (iOS CallKit)"]
+docs/research/lab-viability-report.md:145:- **Built at ₹0 locally:** Full 3-tier routing stack, SIM-less auth (password + Ed25519), dynamic DID pooling + reclaim, strict `mkcert` WebRTC Opus dialer, Tailscale cross-Wi-Fi script, Offline LAN P2P prototype, and React Native `ConnectionService`/`CallKit` bridge stubs.
+README.md byte size: 13
+
+--- DEF-16: CI Automation ---
+ls: .github/workflows: No such file or directory
+
+--- DEF-22: CallTelecomManager Outgoing Call Coverage ---
+30:    fun registerIncomingCall(
+42:                    direction = CallAttributesCompat.DIRECTION_INCOMING,
+73:    fun markActive() {
+84:    fun markDisconnected(local: Boolean) {
+
+--- DEF-10: Offline LAN Integration Check in Android & Web ---
+ZERO_MATCHES (offline-lan completely disconnected from Android and Web apps)
