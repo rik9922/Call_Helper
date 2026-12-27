@@ -53,6 +53,13 @@ class Settings:
         self.asterisk_ari_url: str = os.environ.get("ASTERISK_ARI_URL", "").rstrip("/")
         self.asterisk_ari_user: str = os.environ.get("ASTERISK_ARI_USER", "")
         self.asterisk_ari_pass: str = os.environ.get("ASTERISK_ARI_PASS", "")
+        # Gate 8: ARI Stasis active-call continuity orchestrator (IP -> Backup rescue)
+        self.ari_continuity_enabled: bool = os.environ.get("ARI_CONTINUITY_ENABLED", "true").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        self.ari_rtp_silence_ms: int = max(1000, int(os.environ.get("ARI_RTP_SILENCE_MS", "2500") or "2500"))
         # Phase 9 pluggable outbound PSTN trunk & strict cost/abuse guardrails
         self.trunk_mode: str = os.environ.get("TRUNK_MODE", "mock").strip().lower()
         self.real_sip_host: str = os.environ.get("REAL_SIP_HOST", "").strip()

@@ -457,7 +457,9 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
                   }`}
                 >
                   <span>
-                    {(displayedActiveCdr.final_route ?? displayedActiveCdr.route_decision) === "ROUTE_FAILOVER_CARRIER"
+                    {displayedActiveCdr.ari_rescued || displayedActiveCdr.failover_reason?.startsWith("MIDCALL_")
+                      ? "Backup line connected"
+                      : (displayedActiveCdr.final_route ?? displayedActiveCdr.route_decision) === "ROUTE_FAILOVER_CARRIER"
                       ? "IP Offline → Auto-Switched to Carrier"
                       : (displayedActiveCdr.final_route ?? displayedActiveCdr.route_decision) === "ROUTE_GUEST_WEB_IP"
                       ? "Guest Web IP ₹0"
@@ -466,7 +468,9 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
                       : "Mock Carrier Direct"}
                   </span>
                   <span className="font-mono text-[11px] tabular-nums">
-                    {(displayedActiveCdr.final_route ?? displayedActiveCdr.route_decision) === "ROUTE_FAILOVER_CARRIER"
+                    {displayedActiveCdr.ari_rescued || displayedActiveCdr.failover_reason?.startsWith("MIDCALL_")
+                      ? `ARI Rescue · ${displayedActiveCdr.rescue_ms ?? displayedActiveCdr.failover_ms ?? 0} ms`
+                      : (displayedActiveCdr.final_route ?? displayedActiveCdr.route_decision) === "ROUTE_FAILOVER_CARRIER"
                       ? `${displayedActiveCdr.failover_reason ?? "FAILOVER"}${displayedActiveCdr.failover_ms != null ? ` · ${displayedActiveCdr.failover_ms} ms` : ""}`
                       : `₹${displayedActiveCdr.cost_per_min_inr.toFixed(2)}/min`}
                   </span>

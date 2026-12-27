@@ -1,5 +1,5 @@
-; Call_Helper asterisk-core ARI read-only configuration (Phase 6)
-; Used by control-api to expose live PJSIP contact reachability hints on /api/v1/route/resolve.
+; Call_Helper asterisk-core ARI read/write configuration (Gate 8 — active-call continuity rescue)
+; Bound strictly to 127.0.0.1:8088 + internal Docker callnet.
 
 [general]
 enabled = yes
@@ -7,5 +7,5 @@ pretty = no
 
 [${ASTERISK_ARI_USER}]
 type = user
-read_only = yes
+read_only = no
 password = ${ASTERISK_ARI_PASS}

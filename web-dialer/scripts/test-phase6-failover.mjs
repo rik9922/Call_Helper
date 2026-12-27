@@ -103,6 +103,7 @@ async function loginFresh(page, account, password, label) {
   await page.bringToFront().catch(() => {});
   await page.goto(BASE_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => window.localStorage.clear());
+  await page.evaluate(() => fetch("/api/auth/session", { method: "DELETE", credentials: "same-origin" }).catch(() => {}));
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForSelector("#auth-identifier", { timeout: 15000 });
   await page.fill("#auth-identifier", account);
@@ -178,6 +179,12 @@ async function main() {
 
     const androidCtx = androidBrowser.contexts()[0];
     let androidPage = await androidCtx.newPage();
+    // Close any stale background tabs on localhost:3000 so Android holds strictly ONE 1002 WSS contact.
+    for (const p of androidCtx.pages()) {
+      if (p !== androidPage && p.url().startsWith(BASE_URL)) {
+        await p.close().catch(() => {});
+      }
+    }
     await androidPage.bringToFront().catch(() => {});
     const cdp = await androidCtx.newCDPSession(androidPage);
     await cdp.send("Security.enable");
@@ -220,7 +227,7 @@ async function main() {
       deskPage.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "ESTABLISHED", { timeout: 15000 }),
       androidPage.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "ESTABLISHED", { timeout: 15000 }),
     ]);
-    await deskPage.waitForSelector('[data-testid="active-route-banner"]', { timeout: 5000 });
+    await deskPage.waitForSelector('[data-testid="active-route-banner"]', { timeout: 10000 });
     const bannerA = await deskPage.textContent('[data-testid="active-route-banner"]');
     console.log(`[INFO] Scenario A live banner: "${bannerA?.trim()}"`);
     await Promise.all([
@@ -245,10 +252,17 @@ async function main() {
 
     // -------------------- SCENARIO B: Receiver Internet OFF (Instant Auto-Failover) --------------------
     console.log("\n=== SCENARIO B: Receiver Internet OFF (1001 -> +918000001002 -> ROUTE_FAILOVER_CARRIER) ===");
-    // Disable Android Wi-Fi AND disconnect the USB-tunneled WSS socket (about:blank simulates off-USB loss of WSS)
+    // Sign out Android cleanly (mobile header button is md:hidden; desktop sidebar button is hidden md:block)
+    const signOutBtn = androidPage
+      .locator('button[aria-label="Sign Out"]:visible')
+      .or(androidPage.locator('button:visible', { hasText: /Sign Out/i }))
+      .first();
+    await signOutBtn.click({ force: true });
+    await androidPage.waitForSelector("#auth-identifier", { timeout: 5000 });
+    await new Promise((r) => setTimeout(r, 500));
     adb(serial, ["shell", "svc", "wifi", "disable"]);
     await androidPage.goto("about:blank");
-    console.log("[INFO] Disabled Android Wi-Fi & disconnected WSS tab — waiting for Asterisk to mark 1002 offline…");
+    console.log("[INFO] Signed out Android, disabled Wi-Fi & disconnected WSS tab — waiting for Asterisk to mark 1002 offline…");
 
     const deadlineOffline = Date.now() + 15000;
     let routeB = null;

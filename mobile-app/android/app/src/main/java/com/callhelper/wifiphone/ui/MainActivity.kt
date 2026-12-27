@@ -542,11 +542,16 @@ private fun DialerView(service: CallForegroundService, state: PhoneUiState) {
         Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
             Column(modifier = Modifier.padding(16.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("LIVE WEBRTC TELEMETRY", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
+                val pathLabel = if (state.fsmState == "ARI_RESCUE" || state.activePathTier == "authorized_pstn") {
+                    "Backup line connected (ARI Rescue)"
+                } else {
+                    "Path: ${state.activePathTier} · FSM: ${state.fsmState}"
+                }
                 Text(
-                    "Path: ${state.activePathTier} · FSM: ${state.fsmState}",
+                    pathLabel,
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
-                    color = Color(0xFF065F46),
+                    color = if (state.fsmState == "ARI_RESCUE" || state.activePathTier == "authorized_pstn") Color(0xFF9A3412) else Color(0xFF065F46),
                 )
                 Text(
                     "ICE: ${state.stats.iceState} · Codec: ${state.stats.codec} · RTT: ${state.stats.rttMs ?: "-"} ms",

@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import os
 import secrets
 import time
 from typing import Any, Literal
@@ -57,6 +58,7 @@ from app.security import (
     verify_ed25519_signature,
     verify_password,
 )
+from app.ari_continuity import ari_orchestrator
 from app.path_fsm import PathCandidate, fsm_registry, insert_path_transition
 from app.signaling_ws import router as signaling_router
 
@@ -201,9 +203,13 @@ async def lifespan(_app: FastAPI):
     except Exception:
         pass
     reaper = asyncio.create_task(_guest_reaper_loop())
+    s_boot = get_settings()
+    if s_boot.ari_continuity_enabled and s_boot.asterisk_ari_url and not os.environ.get("PYTEST_CURRENT_TEST"):
+        ari_orchestrator.start()
     try:
         yield
     finally:
+        await ari_orchestrator.stop()
         reaper.cancel()
         with suppress(asyncio.CancelledError):
             await reaper
@@ -1233,9 +1239,26 @@ def list_cdrs(
             (acct, sip_user, sip_alias, acct, sip_user, sub_id, sub_id, limit),
         ).fetchall()
     for r in rows:
-        r["cost_per_min_inr"] = float(r["cost_per_min_inr"])
-        r["estimated_cost_inr"] = float(r["estimated_cost_inr"])
+        _decorate_cdr_row(r)
     return rows
+
+
+def _decorate_cdr_row(r: dict[str, Any]) -> dict[str, Any]:
+    r["cost_per_min_inr"] = float(r["cost_per_min_inr"])
+    r["estimated_cost_inr"] = float(r["estimated_cost_inr"])
+    meta = r.get("metadata") or {}
+    if isinstance(meta, dict):
+        if "ari_rescued" in meta:
+            r["ari_rescued"] = bool(meta["ari_rescued"])
+        if "ip_billsec" in meta:
+            r["ip_billsec"] = int(meta["ip_billsec"] or 0)
+        if "carrier_billsec" in meta:
+            r["carrier_billsec"] = int(meta["carrier_billsec"] or 0)
+        if meta.get("rescue_ms") is not None:
+            r["rescue_ms"] = int(meta["rescue_ms"])
+        if meta.get("call_session_id"):
+            r["call_session_id"] = str(meta["call_session_id"])
+    return r
 
 
 @app.get("/api/v1/cdrs/by-call-id/{call_id}")
@@ -1255,9 +1278,89 @@ def get_cdr_by_call_id(
         raise HTTPException(status_code=404, detail=f"No CDR found for call_id={call_id}")
     if not _subscriber_owns_cdr(conn, sub, row):
         raise HTTPException(status_code=403, detail="Forbidden: CDR does not belong to authenticated subscriber")
-    row["cost_per_min_inr"] = float(row["cost_per_min_inr"])
-    row["estimated_cost_inr"] = float(row["estimated_cost_inr"])
-    return row
+    return _decorate_cdr_row(row)
+
+
+@app.get("/api/v1/cdrs/{call_id}/legs")
+def get_cdr_legs(
+    call_id: str,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT * FROM call_detail_records WHERE call_id = %s ORDER BY id DESC LIMIT 1",
+        (call_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"No CDR found for call_id={call_id}")
+    if not _subscriber_owns_cdr(conn, sub, row):
+        raise HTTPException(status_code=403, detail="Forbidden: CDR does not belong to authenticated subscriber")
+    meta = row.get("metadata") or {}
+    session_id = meta.get("call_session_id") if isinstance(meta, dict) else None
+    session = None
+    legs: list[dict[str, Any]] = []
+    cel_events: list[dict[str, Any]] = []
+    if session_id:
+        srow = conn.execute("SELECT * FROM call_sessions WHERE call_session_id = %s", (session_id,)).fetchone()
+        if srow:
+            session = dict(srow)
+            for k in ("started_at", "answered_at", "ended_at"):
+                if session.get(k):
+                    session[k] = session[k].isoformat()
+            if session.get("orig_public_ip"):
+                session["orig_public_ip"] = str(session["orig_public_ip"])
+            if session.get("term_public_ip"):
+                session["term_public_ip"] = str(session["term_public_ip"])
+        for lr in conn.execute(
+            "SELECT * FROM call_legs WHERE call_session_id = %s ORDER BY created_at ASC, leg_id ASC",
+            (session_id,),
+        ).fetchall():
+            item = dict(lr)
+            item["cost_inr"] = float(item["cost_inr"])
+            for k in ("created_at", "started_at", "answered_at", "ended_at"):
+                if item.get(k):
+                    item[k] = item[k].isoformat()
+            legs.append(item)
+        for ce in conn.execute(
+            "SELECT * FROM call_cel_events WHERE call_session_id = %s ORDER BY id ASC",
+            (session_id,),
+        ).fetchall():
+            item = dict(ce)
+            if item.get("created_at"):
+                item["created_at"] = item["created_at"].isoformat()
+            cel_events.append(item)
+    ip_billsec = sum(l["billsec"] for l in legs if l["leg_type"] == "ip_webrtc")
+    carrier_billsec = sum(l["billsec"] for l in legs if l["leg_type"] == "pstn_fallback")
+    carrier_cost = round(sum(l["cost_inr"] for l in legs if l["leg_type"] == "pstn_fallback"), 4)
+    return {
+        "call_id": call_id,
+        "call_session_id": session_id,
+        "session": session,
+        "legs": legs,
+        "cel_events": cel_events,
+        "split_summary": {
+            "ip_billsec": ip_billsec,
+            "carrier_billsec": carrier_billsec,
+            "ip_cost_inr": 0.0,
+            "carrier_cost_inr": carrier_cost,
+        },
+    }
+
+
+@app.get("/api/v1/continuity/status")
+def api_continuity_status(_internal: None = Depends(require_internal_token)) -> dict[str, Any]:
+    return ari_orchestrator.status()
+
+
+@app.post("/api/v1/continuity/rescue/{call_id}")
+async def api_continuity_rescue(
+    call_id: str,
+    _internal: None = Depends(require_internal_token),
+) -> dict[str, Any]:
+    res = await ari_orchestrator.trigger_rescue_by_call_id(call_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "Call not found"))
+    return res
 
 
 @app.post("/api/v1/cdrs/failover")

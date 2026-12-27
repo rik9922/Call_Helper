@@ -61,6 +61,7 @@ const nextConfig: NextConfig = {
       "/api/v1/trunk/status",
       "/api/v1/cdrs",
       "/api/v1/cdrs/by-call-id/:callId",
+      "/api/v1/cdrs/:callId/legs",
       "/api/v1/guest-links",
       "/api/v1/guest-links/:token([A-Za-z0-9_-]{16,})",
       "/api/v1/guest-links/:token([A-Za-z0-9_-]{16,})/accept",

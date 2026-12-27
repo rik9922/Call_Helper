@@ -111,8 +111,22 @@ def _log_blocked_pstn_cdr(
 
 
 def _probe_pjsip_reachability(local_user: str) -> dict[str, Any]:
-    """Query Asterisk ARI read-only endpoint state for a live reachability hint."""
+    """Query live ContactStatusChange events first, then Asterisk ARI endpoint state."""
     settings = get_settings()
+    try:
+        from app.ari_continuity import ari_orchestrator
+
+        observed = ari_orchestrator.is_endpoint_online(local_user)
+        if observed is not None:
+            return {
+                "online": observed,
+                "state": "online" if observed else "offline",
+                "channel_count": 0,
+                "source": "asterisk_ari_contact_events",
+            }
+    except Exception:
+        pass
+
     if not settings.asterisk_ari_url or not settings.asterisk_ari_user or not settings.asterisk_ari_pass:
         return {"online": None, "state": "unknown", "source": "ari_unconfigured"}
 
@@ -535,12 +549,30 @@ def resolve_route(
         "trunk_mode": settings.trunk_mode,
         "has_push_token": has_push_token,
         "push_wake_wait_seconds": push_wake_wait_seconds,
+        "continuity_stasis": _is_continuity_stasis_active(decision, owner_type, fallback_number),
         "max_call_seconds": (
             settings.pstn_max_call_seconds
             if (decision == "ROUTE_REAL_PSTN" or (fallback_route and fallback_route.get("real_pstn")))
             else None
         ),
     }
+
+
+def _is_continuity_stasis_active(decision: str, owner_type: str, fallback_number: str) -> bool:
+    settings = get_settings()
+    if not (
+        settings.ari_continuity_enabled
+        and decision == "ROUTE_FREE_IP"
+        and owner_type == "local"
+        and bool(fallback_number)
+    ):
+        return False
+    try:
+        from app.ari_continuity import ari_orchestrator
+
+        return ari_orchestrator.is_connected
+    except Exception:
+        return False
 
 
 def record_failover(
@@ -611,11 +643,13 @@ def complete_cdr(
     disposition: str,
     duration_sec: int,
     billsec: int,
+    carrier_billsec_override: int | None = None,
+    extra_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Finalize CDR on call hangup and calculate pro-rata simulated cost in INR."""
     row = conn.execute(
         """
-        SELECT id, caller_account, cost_per_min_inr, route_decision, final_route
+        SELECT id, caller_account, cost_per_min_inr, route_decision, final_route, metadata
         FROM call_detail_records
         WHERE call_id = %s
         ORDER BY id DESC
@@ -628,12 +662,21 @@ def complete_cdr(
 
     effective_route = row["final_route"] or row["route_decision"]
     cost_per_min = Decimal(str(row["cost_per_min_inr"]))
-    if disposition == "ANSWERED" and billsec > 0 and effective_route in ("ROUTE_MOCK_CARRIER", "ROUTE_FAILOVER_CARRIER", "ROUTE_REAL_PSTN"):
-        est_cost = (cost_per_min * Decimal(billsec) / Decimal(60)).quantize(
+    billable_sec = (
+        max(0, int(carrier_billsec_override))
+        if carrier_billsec_override is not None
+        else max(0, int(billsec))
+    )
+    if disposition == "ANSWERED" and billable_sec > 0 and effective_route in ("ROUTE_MOCK_CARRIER", "ROUTE_FAILOVER_CARRIER", "ROUTE_REAL_PSTN"):
+        est_cost = (cost_per_min * Decimal(billable_sec) / Decimal(60)).quantize(
             Decimal("0.0001"), rounding=ROUND_HALF_UP
         )
     else:
         est_cost = Decimal("0.0000")
+
+    merged_meta = dict(row["metadata"] or {})
+    if extra_metadata:
+        merged_meta.update(extra_metadata)
 
     updated = conn.execute(
         """
@@ -644,14 +687,15 @@ def complete_cdr(
             estimated_cost_inr = %s,
             final_route = COALESCE(final_route, route_decision),
             attempted_route = COALESCE(attempted_route, route_decision),
+            metadata = %s,
             ended_at = NOW()
         WHERE id = %s
         RETURNING id, call_id, caller_account, caller_cli, callee_normalized,
                   route_decision, attempted_route, final_route, failover_reason, failover_ms,
                   sip_target, cost_per_min_inr, estimated_cost_inr,
-                  disposition, duration_sec, billsec, started_at, ended_at
+                  disposition, duration_sec, billsec, started_at, ended_at, metadata
         """,
-        (disposition, max(duration_sec, 0), max(billsec, 0), est_cost, row["id"]),
+        (disposition, max(duration_sec, 0), max(billsec, 0), est_cost, Jsonb(merged_meta), row["id"]),
     ).fetchone()
 
     # Phase 7 cleanup hook: mark guest link COMPLETED and remove ephemeral PJSIP Realtime rows

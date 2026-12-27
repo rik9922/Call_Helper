@@ -156,6 +156,27 @@ export const api = {
   getCdrByCallId: (callId: string) =>
     apiFetch<CdrRecord | null>(`/api/v1/cdrs/by-call-id/${encodeURIComponent(callId)}?optional=true`),
 
+  getCallLegs: (callId: string) =>
+    apiFetch<{
+      call_id: string;
+      call_session_id: string | null;
+      legs: Array<{
+        leg_id: string;
+        leg_type: string;
+        route_decision: string;
+        billsec: number;
+        cost_inr: number;
+        disposition: string;
+      }>;
+      cel_events: Array<{ id: number; event_type: string; created_at: string }>;
+      split_summary: {
+        ip_billsec: number;
+        carrier_billsec: number;
+        ip_cost_inr: number;
+        carrier_cost_inr: number;
+      };
+    }>(`/api/v1/cdrs/${encodeURIComponent(callId)}/legs`),
+
   createGuestLink: (host: string, ttlSeconds = 600) =>
     apiFetch<GuestLinkCreated>("/api/v1/guest-links", {
       method: "POST",

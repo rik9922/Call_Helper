@@ -105,6 +105,11 @@ export interface CdrRecord {
   final_route?: RouteDecision | null;
   failover_reason?: string | null;
   failover_ms?: number | null;
+  ari_rescued?: boolean;
+  ip_billsec?: number;
+  carrier_billsec?: number;
+  rescue_ms?: number;
+  call_session_id?: string;
   sip_target: string;
   cost_per_min_inr: number;
   estimated_cost_inr: number;

@@ -147,7 +147,9 @@ export function HistoryView() {
                               : "bg-amber-50 text-amber-800 border-amber-200"
                           }`}
                         >
-                          {isFreeIp
+                          {cdr.ari_rescued || cdr.failover_reason?.startsWith("MIDCALL_")
+                            ? "Backup line connected"
+                            : isFreeIp
                             ? "Free IP ₹0"
                             : isGuestIp
                             ? "Guest Web IP ₹0"
@@ -161,7 +163,9 @@ export function HistoryView() {
                         </span>
                       </td>
                       <td data-label="Failover" className="px-4 py-3 font-mono text-[11px] text-slate-600 whitespace-nowrap">
-                        {cdr.failover_reason
+                        {cdr.ari_rescued || cdr.failover_reason?.startsWith("MIDCALL_")
+                          ? `IP ${cdr.ip_billsec ?? 0}s (₹0) · Backup ${cdr.carrier_billsec ?? 0}s${cdr.rescue_ms != null ? ` · ${cdr.rescue_ms} ms` : ""}`
+                          : cdr.failover_reason
                           ? `${cdr.failover_reason}${cdr.failover_ms != null ? ` (${cdr.failover_ms} ms)` : ""}`
                           : "—"}
                       </td>
