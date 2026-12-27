@@ -8,23 +8,26 @@ import {
   Network,
   Phone,
   PhoneCall,
+  ShieldCheck,
 } from "lucide-react";
 import { api, clearSessionCookies } from "@/lib/api";
 import type { SipCredentials, Subscriber, TrunkStatus, VirtualNumber } from "@/lib/types";
 import { useSipPhone } from "@/lib/useSipPhone";
+import { ComplianceView } from "./ComplianceView";
 import { DialerView } from "./DialerView";
 import { HistoryView } from "./HistoryView";
 import { LoginScreen } from "./LoginScreen";
 import { MyNumbersView } from "./MyNumbersView";
 import { NetworkLabView } from "./NetworkLabView";
 
-type TabId = "dialer" | "numbers" | "history" | "lab";
+type TabId = "dialer" | "numbers" | "history" | "lab" | "compliance";
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: "dialer", label: "Dialer", icon: Phone },
   { id: "numbers", label: "My Numbers", icon: Hash },
   { id: "history", label: "Call History & Route Analytics", icon: BarChart3 },
   { id: "lab", label: "Network Lab", icon: Network },
+  { id: "compliance", label: "Privacy & Compliance", icon: ShieldCheck },
 ];
 
 export function DialerApp() {
@@ -261,6 +264,7 @@ export function DialerApp() {
           )}
           {activeTab === "history" && <HistoryView />}
           {activeTab === "lab" && <NetworkLabView phone={phone} />}
+          {activeTab === "compliance" && <ComplianceView subscriber={subscriber} trunkStatus={trunkStatus} />}
         </main>
       </div>
     </div>

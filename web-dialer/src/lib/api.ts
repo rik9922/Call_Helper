@@ -1,5 +1,8 @@
 import type {
   CdrRecord,
+  ConsentRecord,
+  ConsentType,
+  DpdpExportBundle,
   EnumRecord,
   GuestLinkAccepted,
   GuestLinkCreated,
@@ -110,6 +113,16 @@ export const api = {
     ),
 
   me: () => apiFetch<Subscriber>("/api/v1/auth/me"),
+
+  getConsents: () => apiFetch<ConsentRecord[]>("/api/v1/auth/consent"),
+
+  recordConsent: (payload: { policy_version: string; consent_type: ConsentType; granted: boolean }) =>
+    apiFetch<ConsentRecord>("/api/v1/auth/consent", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  exportMyData: () => apiFetch<DpdpExportBundle>("/api/v1/auth/export"),
 
   getSipCredentials: (host: string) =>
     apiFetch<SipCredentials>(`/api/v1/auth/sip-credentials?host=${encodeURIComponent(host)}`),

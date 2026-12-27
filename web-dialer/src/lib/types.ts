@@ -177,6 +177,52 @@ export interface PathTransitionEvent {
   created_at: string;
 }
 
+export type ConsentType =
+  | "dpdp_data_processing"
+  | "emergency_112_disclosure"
+  | "cdr_retention_notice";
+
+export interface ConsentRecord {
+  id: string;
+  policy_version: string;
+  consent_type: ConsentType;
+  granted: boolean;
+  ip_address: string | null;
+  user_agent: string | null;
+  recorded_at: string;
+}
+
+export interface DpdpExportBundle {
+  exported_at: string;
+  dpdp_notice: string;
+  subscriber: Subscriber;
+  virtual_numbers: VirtualNumber[];
+  devices: Array<{
+    id: string;
+    device_key: string;
+    device_label: string | null;
+    platform: string;
+    revoked_at: string | null;
+    created_at: string;
+  }>;
+  push_tokens: Array<{
+    id: string;
+    device_id: string;
+    platform: string;
+    token_preview: string;
+    app_version: string;
+    active: boolean;
+    updated_at: string;
+  }>;
+  consents: ConsentRecord[];
+  cdrs: Array<
+    CdrRecord & {
+      orig_public_ip?: string | null;
+      term_public_ip?: string | null;
+    }
+  >;
+}
+
 export interface SipCredentials {
   sip_username: string;
   sip_password: string;

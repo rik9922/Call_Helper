@@ -91,7 +91,22 @@
 
 ---
 
-## 5. Honestly Remaining External / Multi-Hardware Gates
+## 5. Full Re-Verification & Gate 9 Privacy & Compliance UI (`v1.8.0-full-reverified`)
+- **Log Bug Fixes:**
+  - `control-api/app/ari_continuity.py`: guarded `PJSIP_HEADER` / `CHANNEL(pjsip,remote_addr)` behind `is_pjsip` (`ch["name"].startswith("PJSIP/")`) — reduced `asterisk-core` `"This function requires a PJSIP channel"` errors to **`0`**.
+  - `infra/kamailio/kamailio.cfg`: added `wsactive` `htable`, `event_route[websocket:closed]`, and `480` fast-fail for closed `;transport=ws` contacts (reduced stale `OPTIONS` spam; `10` transient race warnings observed over 10m window during abrupt disconnects / reused `wsmap` port).
+- **New `web-dialer` Compliance UI (`ComplianceView.tsx` + `DialerApp.tsx` + `test-gate9-compliance-ui.mjs`):** **4/4 PASS** (`112` banner + disabled `Call Now`, DPDP consent grant + audit table, DPDP Section 11 export `account=1001, consents=1, cdrs=259, orig_ip_populated=20, password_hash=absent`, `0` console/page errors); `eslint` + `tsc` PASS.
+- **Complete Re-Verification Battery:**
+  - Core/Security/Econ: `HA_COMPOSE_OK`, `control-api` pytest **`60/60`** (`1.45s`), economics **`6/6`**, `verify_phase1_sip.py` **`4/4`**, `verify_pstn_trunk.py` PASS, `test_security_phase17.py` PASS.
+  - Offline LAN / Gate 6: Python `--selftest` PASS (`6/6` `403`, RMS `~1684`), 2-browser Playwright PASS (`0` WAN), POCO F4 5G ↔ Mac zero `adb reverse` (`941 ms` disc, `8/8` `403`, `1,658 ms` call, `227/223` pkts, `219` decoded frames, `0` Asterisk ch; quiet room mic `peakRms=5`).
+  - WebRTC & Chrome CDP: `webrtc-call-test.mjs` **`7/7`**, Phase 6 **`3/3`** (`failover_ms=15ms`), Phase 7 Guest Link (`632 ms`, `5,832 ms` connect, CDR `418` `orig_public_ip=172.28.0.1`, `410`, purged), Phase 8 Forced TURN Relay (`setup=6,252ms`, BOTH `relay ↔ host`, `0%` loss, `53` Coturn lines).
+  - Native Android APK (zero `adb reverse`): Phase 10 (`622 ms` wake, Core-Telecom `voip=true`, CDR `414`), Gate 5/7 (`CANCEL 132 ms`, `ICE_RESTART 3,710 ms`, CDR `416`), Gate 8 live POCO F4 rescue (`2,912 ms` wall / `20 ms` swap, `"Backup line connected"`, CDR `417`, `ip 5s ₹0.0000` + `fb 1s ₹0.0058`), Gate 8 10-trial **`10/10`** (`avg=15.9ms`, `max=22ms`).
+  - Gate 10: 50-call load **`50/50`** (`1,050.5 ms`, `100` ch, API `p50=41.6ms, p95=47.0ms, max=47.6ms`), Chaos/DR Scenarios 14 (`512.8ms`/`1,124.3ms`) & 15 (`2,494.0ms`/`2,543.1ms`, `sip_reverify=PASS`), Postgres DR **`9/9`** tables exact match (`248,043 B`, `756.1ms`), POCO F4 PSS **`105.3 MiB`** (`107,804 KB`).
+  - `DEF-18` `call_sessions` live proof: `cs_ari_e8ae97ce814b`, `f9cc45bddf88`, `c401de25e271` all populate `orig_public_ip=172.28.0.1` and `term_public_ip=172.28.0.20`.
+
+---
+
+## 6. Honestly Remaining External / Multi-Hardware Gates
 - **Gate 9 (Commercial PSTN / UL-VNO Activation):** Externally gated — software controls are prepped locally, but live commercial interconnect requires written Indian telecom counsel opinion, executed UL-VNO/NSO MOU or DoT Sandbox `G.S.R. 905(E)` order, DigiLocker eKYC, and ≥1-year WORM CDR archival hosting.
 - **Multi-OEM Doze Matrix:** Currently verified on 1 physical OEM (POCO F4 5G, Android 14). Samsung OneUI, Pixel, and Android 8–12 (API 26–32) physical devices still needed before public release.
 - **1-hour battery soak & WAN-unplugged 2nd physical phone:** Requires a second physical Android handset and dedicated 1-hr measurement window.

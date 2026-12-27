@@ -561,9 +561,9 @@ class AriContinuityOrchestrator:
         if role == "legA":
             await self._handle_lega_start(ch, args)
         elif role == "legB":
-            await self._handle_legb_start(chan_id, args)
+            await self._handle_legb_start(ch, args)
         elif role == "legC":
-            await self._handle_legc_start(chan_id, args)
+            await self._handle_legc_start(ch, args)
 
     async def _handle_lega_start(self, ch: dict[str, Any], args: list[str]) -> None:
         # Stasis(callhelper-continuity,legA,call_id,dial_target,fallback_num,fallback_dial,resolved_cli,max_call_secs[,caller_override])
@@ -595,9 +595,12 @@ class AriContinuityOrchestrator:
 
         session_id = f"cs_ari_{uuid.uuid4().hex[:12]}"
         codec = await self._ari_get_var(chan_id, "CHANNEL(audionativeformat)")
-        raw_src_ip = await self._ari_get_var(chan_id, "PJSIP_HEADER(read,X-CallHelper-Source-IP)")
-        if not raw_src_ip:
-            raw_src_ip = await self._ari_get_var(chan_id, "CHANNEL(pjsip,remote_addr)")
+        is_pjsip = str(ch.get("name") or "").startswith("PJSIP/")
+        raw_src_ip = ""
+        if is_pjsip:
+            raw_src_ip = await self._ari_get_var(chan_id, "PJSIP_HEADER(read,X-CallHelper-Source-IP)")
+            if not raw_src_ip:
+                raw_src_ip = await self._ari_get_var(chan_id, "CHANNEL(pjsip,remote_addr)")
         orig_ip = normalize_ip_address(raw_src_ip)
 
         call = ContinuityCall(
@@ -669,7 +672,9 @@ class AriContinuityOrchestrator:
         self._chan_to_call[call.leg_b_id] = (call_id, "legB")
         logger.info("ARI_LEGB_ORIGINATED call_id=%s session=%s bridge=%s legB=%s codec=%s", call_id, session_id, call.bridge_id, call.leg_b_id, codec)
 
-    async def _handle_legb_start(self, chan_id: str, args: list[str]) -> None:
+    async def _handle_legb_start(self, ch: dict[str, Any], args: list[str]) -> None:
+        chan_id = ch["id"]
+        is_pjsip = str(ch.get("name") or "").startswith("PJSIP/")
         call_id = args[1] if len(args) > 1 else ""
         call = self._calls.get(call_id)
         if call is None or call.finalized or call.rescuing:
@@ -696,9 +701,10 @@ class AriContinuityOrchestrator:
             codec = await self._ari_get_var(call.leg_a_id, "CHANNEL(audionativeformat)")
             if codec:
                 call.leg_a_codec = codec
-            legb_remote = normalize_ip_address(await self._ari_get_var(chan_id, "CHANNEL(pjsip,remote_addr)"))
-            if legb_remote:
-                call.term_public_ip = legb_remote
+            if is_pjsip:
+                legb_remote = normalize_ip_address(await self._ari_get_var(chan_id, "CHANNEL(pjsip,remote_addr)"))
+                if legb_remote:
+                    call.term_public_ip = legb_remote
             call.ip_answered_at = _now_utc()
             call.ip_leg_id = f"leg_ip_{uuid.uuid4().hex[:12]}"
 
@@ -937,7 +943,9 @@ class AriContinuityOrchestrator:
         )
         logger.info("ARI_BACKUP_ORIGINATED call_id=%s legC=%s endpoint=%s reason=%s", call.call_id, call.leg_c_id, legc_dial, reason)
 
-    async def _handle_legc_start(self, chan_id: str, args: list[str]) -> None:
+    async def _handle_legc_start(self, ch: dict[str, Any], args: list[str]) -> None:
+        chan_id = ch["id"]
+        is_pjsip = str(ch.get("name") or "").startswith("PJSIP/")
         call_id = args[1] if len(args) > 1 else ""
         call = self._calls.get(call_id)
         if call is None or call.finalized:
@@ -972,9 +980,10 @@ class AriContinuityOrchestrator:
             call.rescued = True
             call.rescuing = False
             call.leg_c_id = chan_id
-            legc_remote = normalize_ip_address(await self._ari_get_var(chan_id, "CHANNEL(pjsip,remote_addr)"))
-            if legc_remote:
-                call.term_public_ip = legc_remote
+            if is_pjsip:
+                legc_remote = normalize_ip_address(await self._ari_get_var(chan_id, "CHANNEL(pjsip,remote_addr)"))
+                if legc_remote:
+                    call.term_public_ip = legc_remote
             call.carrier_answered_at = now
             call.rescue_ms = max(0, int((now - (call.rescue_started_at or now)).total_seconds() * 1000))
             call.carrier_leg_id = f"leg_fb_{uuid.uuid4().hex[:12]}"

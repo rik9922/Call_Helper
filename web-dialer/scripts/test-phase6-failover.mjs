@@ -101,16 +101,24 @@ function getAsteriskContacts() {
 
 async function loginFresh(page, account, password, label) {
   await page.bringToFront().catch(() => {});
-  await page.goto(BASE_URL, { waitUntil: "domcontentloaded" });
+  await page.goto(BASE_URL, { waitUntil: "load" });
   await page.evaluate(() => window.localStorage.clear());
   await page.evaluate(() => fetch("/api/auth/session", { method: "DELETE", credentials: "same-origin" }).catch(() => {}));
-  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.reload({ waitUntil: "load" });
   await page.waitForSelector("#auth-identifier", { timeout: 15000 });
+  await page.waitForTimeout(300);
   await page.fill("#auth-identifier", account);
   await page.fill("#auth-password", password);
   await page.locator("#auth-password").blur();
   await page.locator("form button[type='submit']").scrollIntoViewIfNeeded().catch(() => {});
   await page.getByRole("button", { name: /Sign In & Connect WebRTC/i }).click({ force: true });
+  const started = await page
+    .waitForFunction(() => !document.querySelector("#auth-identifier"), { timeout: 5000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!started) {
+    await page.locator("form").evaluate((f) => f.requestSubmit());
+  }
   await page.waitForFunction(
     () => window.__CALLHELPER_WEBRTC__?.registrationStatus === "REGISTERED",
     { timeout: 25000 }
