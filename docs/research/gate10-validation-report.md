@@ -106,7 +106,15 @@
 
 ---
 
-## 6. Honestly Remaining External / Multi-Hardware Gates
+## 6. Master Verifier, Dead-WS `tcpops` Closure & Android DPDP Parity (`v1.9.0-master-verifier`)
+- **Kamailio `tcpops.so` Closure (`infra/kamailio/kamailio.cfg`):** Added `wsconid` `htable`, `tcp_conid_alive`, `set_forward_no_connect()` on out-of-dialog (`Route 0`) and in-dialog (`has_totag()`) WebSocket routes, silent drop on dead-WS `OPTIONS` (so Asterisk `qualify` genuinely marks stale contacts `Unavail`), and `480` fast-fail on dead-WS `INVITE`/`BYE` — achieved **`KAM_VIA_ERRS=0`** over the full container lifetime.
+- **Asterisk & SIP Hygiene (`infra/asterisk-core/config/extensions.conf`, `infra/scripts/verify_phase1_sip.py`):** Replaced `ExecIf` `DIAL_TARGETS` assignments with safe `GotoIf` + clean `PJSIP/${DIAL_TARGET}` (avoiding Asterisk `sip:` colon splitting and `.invalid` URI `cause=34`), and added RFC 3261 `Expires: 0` unregister teardown in `verify_phase1_sip.py`.
+- **Native Android APK DPDP Parity (`mobile-app/android/`):** Added `ConsentRecordItem` / `DpdpExportSummary` (`Models.kt`), `getConsents()` / `recordConsent()` / `exportMyDataSummary()` (`ControlApiClient.kt`), and `PrivacyComplianceCard` (`MainActivity.kt`); `./gradlew lintDebug assembleDebug` passed and installed onto POCO F4 5G (`Success`).
+- **One-Command Master Regression Harness (`infra/scripts/verify_all_gates.py --mode=fast`):** **`13/13 PASS`** (`9/9` healthy, `60/60` control-api, `6/6` economics, `verify_phase1_sip`, `verify_pstn_trunk`, `test_security_phase17`, Offline LAN selftest, `eslint`/`tsc`, `webrtc-call-test` `7/7`, Gate 9 Compliance UI `4/4`, Gate 8 ARI `10/10` `avg=14.7ms / max=16ms`, `WORM_VERIFY_OK records=322 orig_ip=68 term_ip=53`, `0 ch, 0 stuck, mock, ast_err=0, kam_via=0, secrets clean`).
+
+---
+
+## 7. Honestly Remaining External / Multi-Hardware Gates
 - **Gate 9 (Commercial PSTN / UL-VNO Activation):** Externally gated — software controls are prepped locally, but live commercial interconnect requires written Indian telecom counsel opinion, executed UL-VNO/NSO MOU or DoT Sandbox `G.S.R. 905(E)` order, DigiLocker eKYC, and ≥1-year WORM CDR archival hosting.
 - **Multi-OEM Doze Matrix:** Currently verified on 1 physical OEM (POCO F4 5G, Android 14). Samsung OneUI, Pixel, and Android 8–12 (API 26–32) physical devices still needed before public release.
 - **1-hour battery soak & WAN-unplugged 2nd physical phone:** Requires a second physical Android handset and dedicated 1-hr measurement window.

@@ -614,8 +614,87 @@ private fun DialerView(service: CallForegroundService, state: PhoneUiState) {
         // Phase 15: Background Ring Status Diagnostic Card
         BackgroundRingStatusCard(fcmStatus = state.fcmStatus)
 
+        // Gate 9: Privacy & DPDP Act 2023 Compliance Card
+        PrivacyComplianceCard(service = service)
+
         OutlinedButton(onClick = { service.logout() }, modifier = Modifier.fillMaxWidth()) {
             Text("Sign Out")
+        }
+    }
+}
+
+@Composable
+private fun PrivacyComplianceCard(service: CallForegroundService) {
+    val scope = rememberCoroutineScope()
+    var statusLine by remember { mutableStateOf("Tap below to record consent or check DPDP export.") }
+    var busy by remember { mutableStateOf(false) }
+
+    Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
+        Column(modifier = Modifier.padding(16.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("PRIVACY & DPDP COMPLIANCE", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
+            Text(
+                "Zero SMS OTP · No-CLIR · 112 Blocked on VoIP · DEF-18 IP Audit",
+                fontSize = 11.sp,
+                color = Color(0xFF065F46),
+                fontFamily = FontFamily.Monospace,
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            val msg = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    service.apiClient.recordConsent("2026.1", "emergency_112_disclosure", true)
+                                    val count = service.apiClient.getConsents().size
+                                    "112 disclosure granted (records=$count)"
+                                }.getOrElse { "Error: ${it.message}" }
+                            }
+                            statusLine = msg
+                            busy = false
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Grant 112", fontSize = 11.sp) }
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            val msg = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    service.apiClient.recordConsent("2026.1", "dpdp_data_processing", true)
+                                    val count = service.apiClient.getConsents().size
+                                    "DPDP notice granted (records=$count)"
+                                }.getOrElse { "Error: ${it.message}" }
+                            }
+                            statusLine = msg
+                            busy = false
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Grant DPDP", fontSize = 11.sp) }
+            }
+            Button(
+                enabled = !busy,
+                onClick = {
+                    busy = true
+                    scope.launch {
+                        val msg = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val s = service.apiClient.exportMyDataSummary()
+                                "Export OK: acct=${s.accountCode} cdrs=${s.cdrsCount} orig_ip=${s.origIpCount} consents=${s.consentsCount}"
+                            }.getOrElse { "Error: ${it.message}" }
+                        }
+                        statusLine = msg
+                        busy = false
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Export My Data (DPDP)") }
+            Text(statusLine, fontSize = 11.sp, color = Color(0xFF475569))
         }
     }
 }

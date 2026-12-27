@@ -299,4 +299,73 @@ class ControlApiClient(private var serverHost: String) {
             android.util.Log.w("ControlApiClient", "recordPathTransition failed: ${err.message}")
         }.getOrDefault(false)
     }
+
+    fun getConsents(): List<ConsentRecordItem> {
+        executeWithRefresh { reqBuilder("/api/v1/auth/consent").get().build() }.use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IllegalStateException("Consents fetch failed (${resp.code})")
+            val arr = JSONArray(raw)
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.getJSONObject(i)
+                    add(
+                        ConsentRecordItem(
+                            id = item.getString("id"),
+                            policyVersion = item.optString("policy_version", "2026.1"),
+                            consentType = item.getString("consent_type"),
+                            granted = item.optBoolean("granted", false),
+                            recordedAt = item.optString("recorded_at", ""),
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun recordConsent(policyVersion: String, consentType: String, granted: Boolean): ConsentRecordItem {
+        val body = JSONObject()
+            .put("policy_version", policyVersion)
+            .put("consent_type", consentType)
+            .put("granted", granted)
+            .toString()
+            .toRequestBody(jsonType)
+        executeWithRefresh { reqBuilder("/api/v1/auth/consent").post(body).build() }.use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IllegalStateException("Record consent failed (${resp.code})")
+            val item = JSONObject(raw)
+            return ConsentRecordItem(
+                id = item.getString("id"),
+                policyVersion = item.optString("policy_version", policyVersion),
+                consentType = item.optString("consent_type", consentType),
+                granted = item.optBoolean("granted", granted),
+                recordedAt = item.optString("recorded_at", ""),
+            )
+        }
+    }
+
+    fun exportMyDataSummary(): DpdpExportSummary {
+        executeWithRefresh { reqBuilder("/api/v1/auth/export").get().build() }.use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw IllegalStateException("DPDP export failed (${resp.code})")
+            val obj = JSONObject(raw)
+            val sub = obj.getJSONObject("subscriber")
+            val cdrs = obj.optJSONArray("cdrs") ?: JSONArray()
+            var origIpCount = 0
+            for (i in 0 until cdrs.length()) {
+                val c = cdrs.getJSONObject(i)
+                if (!c.isNull("orig_public_ip") && c.optString("orig_public_ip").isNotBlank()) {
+                    origIpCount += 1
+                }
+            }
+            return DpdpExportSummary(
+                accountCode = sub.optString("account_code", ""),
+                numbersCount = obj.optJSONArray("virtual_numbers")?.length() ?: 0,
+                devicesCount = obj.optJSONArray("devices")?.length() ?: 0,
+                consentsCount = obj.optJSONArray("consents")?.length() ?: 0,
+                cdrsCount = cdrs.length(),
+                origIpCount = origIpCount,
+                exportedAt = obj.optString("exported_at", ""),
+            )
+        }
+    }
 }

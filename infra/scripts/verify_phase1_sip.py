@@ -235,7 +235,7 @@ class MiniSIPClient:
             time.sleep(0.05)
         raise TimeoutError(f"Timeout waiting for final SIP reply to {call_id} CSeq {cseq_num}")
 
-    def register(self) -> tuple[int, str]:
+    def register(self, expires: int = 300) -> tuple[int, str]:
         call_id = f"reg-{self.user}-{uuid.uuid4().hex[:8]}@{self.local_ip}"
         uri = f"sip:{self.domain}"
         from_tag = uuid.uuid4().hex[:8]
@@ -251,7 +251,7 @@ class MiniSIPClient:
             f"Call-ID: {call_id}\r\n"
             f"CSeq: {c1} REGISTER\r\n"
             f"Contact: <sip:{self.user}@{self.local_ip}:{self.port}>\r\n"
-            "Expires: 300\r\n"
+            f"Expires: {expires}\r\n"
             "Content-Length: 0\r\n\r\n"
         )
         self._send(req1)
@@ -275,7 +275,7 @@ class MiniSIPClient:
                 f"CSeq: {c2} REGISTER\r\n"
                 f"Contact: <sip:{self.user}@{self.local_ip}:{self.port}>\r\n"
                 f"{auth_line}\r\n"
-                "Expires: 300\r\n"
+                f"Expires: {expires}\r\n"
                 "Content-Length: 0\r\n\r\n"
             )
             self._send(req2)
@@ -438,6 +438,11 @@ def main() -> int:
             failed = True
         print(f"[{'PASS' if ok else 'FAIL'}] INVITE 1001-sip -> +919999000004 => {line} (Call-ID={cid})")
     finally:
+        for client in (c1001_webrtc, c1001_sip, c1002_sip):
+            try:
+                client.register(expires=0)
+            except Exception:
+                pass
         c1001_webrtc.close()
         c1001_sip.close()
         c1002_sip.close()

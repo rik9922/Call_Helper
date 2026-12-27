@@ -58,6 +58,24 @@ data class CallStatsSnapshot(
     val packetLossPct: Double = 0.0,
 )
 
+data class ConsentRecordItem(
+    val id: String,
+    val policyVersion: String,
+    val consentType: String,
+    val granted: Boolean,
+    val recordedAt: String,
+)
+
+data class DpdpExportSummary(
+    val accountCode: String,
+    val numbersCount: Int,
+    val devicesCount: Int,
+    val consentsCount: Int,
+    val cdrsCount: Int,
+    val origIpCount: Int,
+    val exportedAt: String,
+)
+
 data class PhoneUiState(
     val serverHost: String = "",
     val isLoggedIn: Boolean = false,
