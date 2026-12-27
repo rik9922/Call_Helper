@@ -43,19 +43,36 @@ def normalize_number(raw: str) -> str:
     return digits or value
 
 
+FORBIDDEN_CLIR_VALUES = frozenset(
+    {"anonymous", "restricted", "private", "withheld", "unknown", "unavailable", "blocked"}
+)
+EMERGENCY_NUMBERS = frozenset({"112", "911", "100", "101", "102", "108", "999"})
+
+
+def is_emergency_number(raw: str) -> bool:
+    """Return True if target matches Indian/international emergency short codes."""
+    compact = re.sub(r"[\s\-().]", "", raw.strip())
+    if compact.startswith("+91"):
+        compact = compact[3:]
+    elif compact.startswith("+"):
+        compact = compact[1:]
+    return compact in EMERGENCY_NUMBERS
+
+
 def resolve_caller_cli(conn: Connection, caller_account: str | None, override_cli: str | None = None) -> str:
     """Return the caller's outbound Caller ID from virtual_numbers.
 
-    A client-supplied override (X-Caller-ID header) is honored ONLY if that number is an active
-    virtual number owned by the authenticated caller; otherwise the caller's default CLI is used
-    (Phase 17: prevents Caller-ID spoofing).
+    Enforces DoT no-CLIR policy (Gate 9): anonymous/restricted/withheld caller identities are
+    strictly forbidden. A client-supplied override (X-Caller-ID header) is honored ONLY if that
+    number is an active virtual number owned by the authenticated caller; otherwise the caller's
+    default CLI is used (Phase 17: prevents Caller-ID spoofing).
     """
-    if not caller_account:
-        return "anonymous"
+    if not caller_account or caller_account.strip().lower() in FORBIDDEN_CLIR_VALUES:
+        raise ValueError("CLIR_FORBIDDEN: Authenticated subscriber Caller ID is required (DoT no-CLIR policy)")
 
     # Strip -sip companion suffix when looking up subscriber account_code
     base_account = caller_account[:-4] if caller_account.endswith("-sip") else caller_account
-    if override_cli:
+    if override_cli and override_cli.strip().lower() not in FORBIDDEN_CLIR_VALUES:
         wanted = normalize_number(override_cli)
         owned = conn.execute(
             """

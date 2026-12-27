@@ -410,6 +410,11 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
     }
 
     fun placeCall(target: String) {
+        val cleaned = target.trim().replace(Regex("[\\s\\-().]"), "").removePrefix("+91").removePrefix("+")
+        if (cleaned in setOf("112", "911", "100", "101", "102", "108", "999")) {
+            _uiState.update { it.copy(lastEvent = "Emergency $cleaned requires cellular/native dialer") }
+            return
+        }
         val creds = currentCreds ?: return
         val client = sipClient ?: return
         val cli = _uiState.value.activeCli

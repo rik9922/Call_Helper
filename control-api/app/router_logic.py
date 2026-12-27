@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+import ipaddress
 import json
 from typing import Any
 from urllib import error as url_error, parse as url_parse, request as url_request
@@ -15,7 +16,51 @@ from psycopg.types.json import Jsonb
 
 from app.config import get_settings
 from app.guest_links import complete_guest_link
-from app.numbering import normalize_number, resolve_caller_cli
+from app.numbering import is_emergency_number, normalize_number, resolve_caller_cli
+
+
+def normalize_ip_address(raw: str | None) -> str | None:
+    """Normalize an IPv4/IPv6 string (stripping optional :port / [brackets]) or return None."""
+    if not raw:
+        return None
+    val = raw.strip()
+    if not val:
+        return None
+    # Strip trailing ;params if SIP URI host passed
+    val = val.split(";", 1)[0].strip()
+    if val.startswith("["):
+        end_bracket = val.find("]")
+        if end_bracket != -1:
+            val = val[1:end_bracket]
+    elif val.count(":") == 1:
+        # IPv4:port
+        host_part, port_part = val.rsplit(":", 1)
+        if port_part.isdigit():
+            val = host_part
+    try:
+        return str(ipaddress.ip_address(val))
+    except ValueError:
+        return None
+
+
+def _resolve_term_ip(conn: Connection, decision: str, owner_type: str, dial_target: str) -> str | None:
+    """Resolve the best-known terminating signaling/media IP for CDR audit logging (DEF-18)."""
+    settings = get_settings()
+    if owner_type == "peered_voip":
+        return "172.28.0.70"
+    if owner_type == "mock_carrier":
+        return "172.28.0.40"
+    if owner_type == "real_pstn":
+        return normalize_ip_address(settings.real_sip_host)
+    if (owner_type == "local" or decision == "ROUTE_GUEST_WEB_IP") and dial_target:
+        lookup = dial_target.split("@", 1)[0].replace("sip:", "", 1)
+        try:
+            from app.ari_continuity import ari_orchestrator
+
+            return ari_orchestrator.get_endpoint_contact_ip(lookup)
+        except Exception:
+            return None
+    return None
 
 
 def get_pstn_allowlist() -> set[str]:
@@ -87,15 +132,17 @@ def _log_blocked_pstn_cdr(
     normalized: str,
     block_code: str,
     reason: str,
+    orig_public_ip: str | None = None,
 ) -> int:
     row = conn.execute(
         """
         INSERT INTO call_detail_records (
             call_id, caller_account, caller_cli, callee_raw, callee_normalized,
             route_decision, attempted_route, final_route, sip_target,
-            cost_per_min_inr, estimated_cost_inr, disposition, ended_at, metadata
+            cost_per_min_inr, estimated_cost_inr, disposition, ended_at,
+            orig_public_ip, metadata
         )
-        VALUES (%s, %s, %s, %s, %s, 'ROUTE_BLOCKED_PSTN', 'ROUTE_REAL_PSTN', 'ROUTE_BLOCKED_PSTN', '', 0.0000, 0.0000, 'FAILED', NOW(), %s)
+        VALUES (%s, %s, %s, %s, %s, 'ROUTE_BLOCKED_PSTN', 'ROUTE_REAL_PSTN', 'ROUTE_BLOCKED_PSTN', '', 0.0000, 0.0000, 'FAILED', NOW(), %s, %s)
         RETURNING id
         """,
         (
@@ -104,6 +151,7 @@ def _log_blocked_pstn_cdr(
             resolved_cli,
             target_raw,
             normalized,
+            orig_public_ip,
             Jsonb({"owner_type": "real_pstn", "block_code": block_code, "reason": reason}),
         ),
     ).fetchone()
@@ -159,12 +207,73 @@ def resolve_route(
     log_cdr: bool = True,
     *,
     asterisk_mode: bool = False,
+    orig_ip: str | None = None,
 ) -> dict[str, Any]:
     """Query Private ENUM first; return primary IP route + optional carrier fallback."""
     settings = get_settings()
     normalized = normalize_number(target_raw)
-    resolved_cli = resolve_caller_cli(conn, caller_account, override_cli)
     effective_call_id = call_id or f"route-{uuid.uuid4().hex[:12]}"
+    norm_orig_ip = normalize_ip_address(orig_ip)
+
+    # Gate 9: Mandatory emergency-number intercept (never route 112/911/100/101/102/108 over VoIP)
+    if is_emergency_number(target_raw):
+        return {
+            "call_id": effective_call_id,
+            "callee_raw": target_raw,
+            "callee_normalized": normalized,
+            "route_decision": "ROUTE_EMERGENCY_NATIVE_REQUIRED",
+            "owner_type": "emergency",
+            "sip_target": "",
+            "dial_target": "",
+            "resolved_cli": caller_account or "",
+            "cost_per_min_inr": 0.0,
+            "reason": (
+                "Emergency numbers (112/100/101/102/108/911) require a SIM-equipped cellular phone "
+                "or native dialer and are not supported over Wi-Fi VoIP."
+            ),
+            "cdr_id": None,
+            "primary_route": None,
+            "fallback_route": None,
+            "fallback_number": "",
+            "fallback_dial_target": "",
+            "fallback_sip_target": "",
+            "reachability": {"online": False, "state": "emergency_native_required", "source": "dot_112_guard"},
+            "ip_online": False,
+        }
+
+    # Gate 9: Strict DoT no-CLIR enforcement (forbid anonymous/restricted caller identities)
+    try:
+        resolved_cli = resolve_caller_cli(conn, caller_account, override_cli)
+    except ValueError as exc:
+        msg = str(exc)
+        clir_res: dict[str, Any] = {
+            "call_id": effective_call_id,
+            "callee_raw": target_raw,
+            "callee_normalized": normalized,
+            "route_decision": "ROUTE_CLIR_BLOCKED",
+            "block_code": "CLIR_FORBIDDEN",
+            "owner_type": "policy",
+            "sip_target": "",
+            "dial_target": "",
+            "resolved_cli": "",
+            "cost_per_min_inr": 0.0,
+            "reason": msg,
+            "cdr_id": None,
+            "primary_route": None,
+            "fallback_route": None,
+            "fallback_number": "",
+            "fallback_dial_target": "",
+            "fallback_sip_target": "",
+            "reachability": {"online": False, "state": "clir_forbidden", "source": "dot_no_clir_guard"},
+            "ip_online": False,
+        }
+        if not asterisk_mode:
+            clir_res["_http_error"] = {
+                "status_code": 403,
+                "detail": {"code": "CLIR_FORBIDDEN", "message": msg},
+            }
+        return clir_res
+
     carrier_rate = settings.mock_carrier_rate_per_min_inr.quantize(Decimal("0.0001"))
 
     # Phase 7: Ephemeral guest_* callers are strictly locked to their creator_account
@@ -206,6 +315,7 @@ def resolve_route(
         creator = guest_row["creator_account"]
         sip_target = f"sip:{creator}@{settings.sip_domain}"
         reachability = _probe_pjsip_reachability(creator)
+        norm_term_ip_g = _resolve_term_ip(conn, "ROUTE_GUEST_WEB_IP", "local", creator)
         cdr_id_g: int | None = None
         if log_cdr:
             cdr_g = conn.execute(
@@ -213,9 +323,10 @@ def resolve_route(
                 INSERT INTO call_detail_records (
                     call_id, caller_account, caller_cli, callee_raw, callee_normalized,
                     route_decision, attempted_route, final_route, sip_target,
-                    cost_per_min_inr, estimated_cost_inr, disposition, metadata
+                    cost_per_min_inr, estimated_cost_inr, disposition,
+                    orig_public_ip, term_public_ip, metadata
                 )
-                VALUES (%s, %s, %s, %s, %s, 'ROUTE_GUEST_WEB_IP', 'ROUTE_GUEST_WEB_IP', 'ROUTE_GUEST_WEB_IP', %s, 0.0000, 0.0000, 'ROUTED', %s)
+                VALUES (%s, %s, %s, %s, %s, 'ROUTE_GUEST_WEB_IP', 'ROUTE_GUEST_WEB_IP', 'ROUTE_GUEST_WEB_IP', %s, 0.0000, 0.0000, 'ROUTED', %s, %s, %s)
                 RETURNING id
                 """,
                 (
@@ -225,6 +336,8 @@ def resolve_route(
                     target_raw,
                     creator,
                     sip_target,
+                    norm_orig_ip,
+                    norm_term_ip_g,
                     Jsonb({"owner_type": "guest_web", "guest_token": guest_row["token"], "creator_cli": guest_row["caller_cli"]}),
                 ),
             ).fetchone()
@@ -374,6 +487,7 @@ def resolve_route(
                         normalized=normalized,
                         block_code="PSTN_NUMBER_NOT_ALLOWLISTED",
                         reason=block_msg,
+                        orig_public_ip=norm_orig_ip,
                     )
                 result_blocked = {
                     "call_id": effective_call_id,
@@ -422,6 +536,7 @@ def resolve_route(
                         normalized=normalized,
                         block_code="PSTN_DAILY_BUDGET_EXCEEDED",
                         reason=block_msg,
+                        orig_public_ip=norm_orig_ip,
                     )
                 result_budget = {
                     "call_id": effective_call_id,
@@ -499,14 +614,16 @@ def resolve_route(
         }
         if decision == "ROUTE_REAL_PSTN":
             cdr_meta["reserved_seconds"] = settings.pstn_max_call_seconds
+        norm_term_ip = _resolve_term_ip(conn, decision, owner_type, dial_target)
         cdr = conn.execute(
             """
             INSERT INTO call_detail_records (
                 call_id, caller_account, caller_cli, callee_raw, callee_normalized,
                 route_decision, attempted_route, final_route, sip_target,
-                cost_per_min_inr, estimated_cost_inr, disposition, metadata
+                cost_per_min_inr, estimated_cost_inr, disposition,
+                orig_public_ip, term_public_ip, metadata
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'ROUTED', %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'ROUTED', %s, %s, %s)
             RETURNING id
             """,
             (
@@ -521,6 +638,8 @@ def resolve_route(
                 sip_target,
                 cost_per_min,
                 initial_est,
+                norm_orig_ip,
+                norm_term_ip,
                 Jsonb(cdr_meta),
             ),
         ).fetchone()
@@ -581,6 +700,7 @@ def record_failover(
     reason: str,
     fallback_target: str,
     fallback_sip_target: str | None = None,
+    term_public_ip: str | None = None,
 ) -> dict[str, Any] | None:
     """Record live IP -> Carrier failover on an in-flight call and compute failover_ms."""
     settings = get_settings()
@@ -615,6 +735,7 @@ def record_failover(
     if is_real_pstn:
         meta["real_pstn"] = "true"
 
+    norm_term_ip = normalize_ip_address(term_public_ip) or ("172.28.0.40" if not is_real_pstn else normalize_ip_address(settings.real_sip_host))
     updated = conn.execute(
         """
         UPDATE call_detail_records
@@ -626,13 +747,15 @@ def record_failover(
             sip_target = %s,
             cost_per_min_inr = %s,
             estimated_cost_inr = %s,
+            term_public_ip = COALESCE(%s, term_public_ip),
             metadata = %s
         WHERE id = %s
         RETURNING id, call_id, caller_account, caller_cli, callee_normalized,
                   route_decision, attempted_route, final_route, failover_reason, failover_ms,
-                  sip_target, cost_per_min_inr, estimated_cost_inr, disposition, started_at
+                  sip_target, cost_per_min_inr, estimated_cost_inr, disposition, started_at,
+                  orig_public_ip, term_public_ip
         """,
-        (reason, failover_ms, sip_target, carrier_rate, carrier_rate, Jsonb(meta), row["id"]),
+        (reason, failover_ms, sip_target, carrier_rate, carrier_rate, norm_term_ip, Jsonb(meta), row["id"]),
     ).fetchone()
     return updated
 
@@ -645,6 +768,8 @@ def complete_cdr(
     billsec: int,
     carrier_billsec_override: int | None = None,
     extra_metadata: dict[str, Any] | None = None,
+    orig_public_ip: str | None = None,
+    term_public_ip: str | None = None,
 ) -> dict[str, Any] | None:
     """Finalize CDR on call hangup and calculate pro-rata simulated cost in INR."""
     row = conn.execute(
@@ -678,6 +803,8 @@ def complete_cdr(
     if extra_metadata:
         merged_meta.update(extra_metadata)
 
+    norm_orig_ip = normalize_ip_address(orig_public_ip)
+    norm_term_ip = normalize_ip_address(term_public_ip)
     updated = conn.execute(
         """
         UPDATE call_detail_records
@@ -687,15 +814,18 @@ def complete_cdr(
             estimated_cost_inr = %s,
             final_route = COALESCE(final_route, route_decision),
             attempted_route = COALESCE(attempted_route, route_decision),
+            orig_public_ip = COALESCE(%s, orig_public_ip),
+            term_public_ip = COALESCE(%s, term_public_ip),
             metadata = %s,
             ended_at = NOW()
         WHERE id = %s
         RETURNING id, call_id, caller_account, caller_cli, callee_normalized,
                   route_decision, attempted_route, final_route, failover_reason, failover_ms,
                   sip_target, cost_per_min_inr, estimated_cost_inr,
-                  disposition, duration_sec, billsec, started_at, ended_at, metadata
+                  disposition, duration_sec, billsec, started_at, ended_at,
+                  orig_public_ip, term_public_ip, metadata
         """,
-        (disposition, max(duration_sec, 0), max(billsec, 0), est_cost, Jsonb(merged_meta), row["id"]),
+        (disposition, max(duration_sec, 0), max(billsec, 0), est_cost, norm_orig_ip, norm_term_ip, Jsonb(merged_meta), row["id"]),
     ).fetchone()
 
     # Phase 7 cleanup hook: mark guest link COMPLETED and remove ephemeral PJSIP Realtime rows

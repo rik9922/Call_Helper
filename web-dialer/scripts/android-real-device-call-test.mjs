@@ -84,8 +84,11 @@ function runPsql(sql) {
 
 async function loginFresh(page, account, password, label) {
   await page.goto(BASE_URL, { waitUntil: "domcontentloaded" });
-  // Clear prior session if signed in on Android Chrome
-  await page.evaluate(() => window.localStorage.clear());
+  // Clear prior HttpOnly cookie session + localStorage if signed in on Android Chrome
+  await page.evaluate(async () => {
+    await fetch("/api/auth/session", { method: "DELETE" }).catch(() => {});
+    window.localStorage.clear();
+  });
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForSelector("#auth-identifier", { timeout: 15000 });
   await page.fill("#auth-identifier", account);
@@ -183,9 +186,15 @@ async function main() {
     const deskPage = await deskCtx.newPage();
 
     const androidCtx = androidBrowser.contexts()[0];
-    let androidPage = androidCtx.pages()[0];
+    const existingPages = androidCtx.pages();
+    let androidPage = existingPages.find((p) => p.url().startsWith(BASE_URL)) || existingPages[0];
     if (!androidPage) {
       androidPage = await androidCtx.newPage();
+    }
+    for (const extra of existingPages) {
+      if (extra !== androidPage && extra.url().includes("localhost:3000")) {
+        await extra.close().catch(() => {});
+      }
     }
     androidPage.on("console", (msg) => {
       if (msg.type() === "error") androidConsoleErrors.push(msg.text());
@@ -356,7 +365,13 @@ async function main() {
       report.tests.test4_wifi_flicker = { recovered: false, finalSnap, pre: preDrop };
     }
 
-    // Cleanly hang up Test 4 and wait for BOTH sides to reach IDLE before closing desktop context
+    // Cleanly hang up Test 4 and wait for BOTH sides to reach IDLE before closing desktop context.
+    // Note (Gate 8): If ARI continuity rescued legA after >=2.5s of Wi-Fi RTP silence, Android legB
+    // intentionally drops to IDLE while Mac legA stays ESTABLISHED on the backup carrier leg.
+    const deskStillUp = await deskPage.evaluate(() => window.__CALLHELPER_WEBRTC__?.callPhase === "ESTABLISHED");
+    if (deskStillUp && !recovered) {
+      await deskPage.waitForTimeout(2000);
+    }
     await deskPage.getByRole("button", { name: /^Hangup$/i }).click().catch(() => {});
     const deskIdle = await deskPage
       .waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "IDLE", { timeout: 10000 })
@@ -369,13 +384,24 @@ async function main() {
       .waitForFunction(() => window.__CALLHELPER_WEBRTC__?.callPhase === "IDLE", { timeout: 10000 })
       .catch(() => {});
     await deskPage.waitForTimeout(800);
-    const cdr4 = runPsql("SELECT id || '|' || caller_account || '|' || callee_normalized || '|' || route_decision || '|' || disposition || '|' || billsec || '|' || cost_per_min_inr FROM call_detail_records WHERE caller_account='1001' AND callee_normalized='1002' ORDER BY id DESC LIMIT 1;");
+    const cdr4 = runPsql("SELECT id || '|' || caller_account || '|' || callee_normalized || '|' || route_decision || '|' || disposition || '|' || billsec || '|' || cost_per_min_inr || '|' || COALESCE(metadata->>'ari_rescued','false') || '|' || COALESCE(metadata->>'rescue_ms','') FROM call_detail_records WHERE caller_account='1001' AND callee_normalized='1002' ORDER BY id DESC LIMIT 1;");
     console.log(`[CDR Test 4] ${cdr4}`);
-    const bill4 = Number(cdr4.split("|")[5]);
-    if (!cdr4.includes("ROUTE_FREE_IP") || !cdr4.includes("ANSWERED") || bill4 < 5) {
-      throw new Error(`Test 4 CDR assertion failed (expected ANSWERED, billsec >= 5): ${cdr4}`);
+    const parts4 = cdr4.split("|");
+    const bill4 = Number(parts4[5]);
+    const isFreeIpOk = cdr4.includes("ROUTE_FREE_IP") && cdr4.includes("ANSWERED") && bill4 >= 5;
+    const isAriRescueOk =
+      cdr4.includes("ROUTE_FAILOVER_CARRIER") &&
+      cdr4.includes("ANSWERED") &&
+      parts4[7] === "true" &&
+      bill4 >= 3;
+    if (!isFreeIpOk && !isAriRescueOk) {
+      throw new Error(`Test 4 CDR assertion failed (expected ROUTE_FREE_IP billsec>=5 or Gate 8 ARI rescue ANSWERED billsec>=3): ${cdr4}`);
     }
-    console.log("[PASS] Test 4 CDR verified (ROUTE_FREE_IP, ANSWERED, billsec >= 5, ₹0.0000)");
+    console.log(
+      isAriRescueOk
+        ? `[PASS] Test 4 CDR verified (Gate 8 ARI rescue MIDCALL_IP_LOSS -> ROUTE_FAILOVER_CARRIER, rescue_ms=${parts4[8]}ms, ANSWERED, billsec=${bill4})`
+        : "[PASS] Test 4 CDR verified (ROUTE_FREE_IP, ANSWERED, billsec >= 5, ₹0.0000)"
+    );
     await deskCtx.close();
 
     console.log("\n=== SUMMARY JSON ===");

@@ -395,6 +395,7 @@ private fun LoginView(
 
 @Composable
 private fun DialerView(service: CallForegroundService, state: PhoneUiState) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var target by remember { mutableStateOf("") }
     var route by remember { mutableStateOf<RoutePreview?>(null) }
@@ -478,24 +479,64 @@ private fun DialerView(service: CallForegroundService, state: PhoneUiState) {
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        route?.let { r ->
-                            val label = when {
-                                r.routeDecision == "ROUTE_FREE_IP" && r.ipOnline == false && r.fallbackNumber.isNotBlank() ->
-                                    "Failover → ${r.fallbackNumber}"
-                                r.routeDecision == "ROUTE_FREE_IP" -> "Free IP ₹0"
-                                r.routeDecision == "ROUTE_BLOCKED_PSTN" -> "Blocked (Guardrail)"
-                                else -> "Carrier (₹${r.costPerMinInr}/min sim)"
+                        val cleanedTarget = target.trim().replace(Regex("[\\s\\-().]"), "").removePrefix("+91").removePrefix("+")
+                        val isEmergency = cleanedTarget in setOf("112", "911", "100", "101", "102", "108", "999")
+                        if (isEmergency) {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF2F2)),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        "Emergency Calling Unavailable over Wi-Fi VoIP",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF991B1B),
+                                    )
+                                    Text(
+                                        "Dial $cleanedTarget using your phone's native cellular dialer.",
+                                        fontSize = 11.sp,
+                                        color = Color(0xFF7F1D1D),
+                                    )
+                                    Button(
+                                        onClick = {
+                                            val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$cleanedTarget"))
+                                            dialIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            context.startActivity(dialIntent)
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text("Open Native Dialer ($cleanedTarget)")
+                                    }
+                                }
                             }
-                            Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF047857))
+                        } else {
+                            route?.let { r ->
+                                val label = when {
+                                    r.routeDecision == "ROUTE_FREE_IP" && r.ipOnline == false && r.fallbackNumber.isNotBlank() ->
+                                        "Failover → ${r.fallbackNumber}"
+                                    r.routeDecision == "ROUTE_FREE_IP" -> "Free IP ₹0"
+                                    r.routeDecision == "ROUTE_BLOCKED_PSTN" -> "Blocked (Guardrail)"
+                                    else -> "Carrier (₹${r.costPerMinInr}/min sim)"
+                                }
+                                Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF047857))
+                            }
                         }
                         Button(
                             onClick = { service.placeCall(target) },
-                            enabled = target.isNotBlank() && state.regStatus == "REGISTERED",
+                            enabled = target.isNotBlank() && !isEmergency && state.regStatus == "REGISTERED",
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text("Call Now")
                         }
+                        Text(
+                            "No 112 emergency calling over Wi-Fi VoIP.",
+                            fontSize = 10.sp,
+                            color = Color(0xFF64748B),
+                        )
                     }
 
                     CallPhase.INCOMING -> {

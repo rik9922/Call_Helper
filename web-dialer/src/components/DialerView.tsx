@@ -45,6 +45,15 @@ const DIALPAD = [
   ["#", ""],
 ];
 
+const EMERGENCY_NUMBERS = new Set(["112", "911", "100", "101", "102", "108", "999"]);
+
+function isEmergencyNumber(raw: string): boolean {
+  let compact = raw.trim().replace(/[\s\-().]/g, "");
+  if (compact.startsWith("+91")) compact = compact.slice(3);
+  else if (compact.startsWith("+")) compact = compact.slice(1);
+  return EMERGENCY_NUMBERS.has(compact);
+}
+
 const QUICK_TARGETS = [
   { label: "1002 (IP)", value: "1002" },
   { label: "1003 (IP)", value: "1003" },
@@ -157,6 +166,10 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
   const handleDial = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!target.trim()) return;
+    if (isEmergencyNumber(target)) {
+      setCallError("Emergency numbers (112/100/101/102/108/911) are not supported over Wi-Fi VoIP. Use a SIM-equipped cellular phone.");
+      return;
+    }
     setCallError(null);
     try {
       await phone.placeCall(target, activeCli);
@@ -187,8 +200,10 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
   const isFreeIp = displayedRoutePreview?.route_decision === "ROUTE_FREE_IP";
   const inCall = phone.callPhase !== "IDLE";
   const normalizedTarget = target.trim().replace(/[\s\-()]/g, "");
+  const isEmergencyTarget = isEmergencyNumber(target);
   const isMockLabCarrier = /^(\+?91)?999900000[1-5]$/.test(normalizedTarget);
   const isRealUnroutedPstn =
+    !isEmergencyTarget &&
     Boolean(displayedRoutePreview) &&
     !isFreeIp &&
     !isMockLabCarrier &&
@@ -245,9 +260,19 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
           </div>
         </form>
 
-        {/* Live Route Badge */}
+        {/* Live Route Badge / Emergency 112 Guard */}
         <div className="min-h-[42px] mb-5 flex flex-col gap-2">
-          {routeLoading ? (
+          {isEmergencyTarget ? (
+            <div
+              role="alert"
+              data-testid="emergency-112-banner"
+              className="w-full rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900 leading-relaxed"
+            >
+              <strong>Emergency Calling Unavailable (112):</strong> Wi-Fi VoIP cannot connect emergency services (
+              <code className="font-mono">{normalizedTarget}</code>). Please dial{" "}
+              <strong>112</strong> directly on a SIM-equipped cellular phone or native dialer.
+            </div>
+          ) : routeLoading ? (
             <span className="inline-flex items-center gap-2 text-xs text-slate-500 bg-slate-100 px-3 py-1.5 rounded-full">
               Checking Private ENUM…
             </span>
@@ -315,7 +340,7 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
         <button
           type="button"
           onClick={() => (inCall ? void phone.hangup() : void handleDial())}
-          disabled={!inCall && (!target.trim() || phone.registrationStatus !== "REGISTERED")}
+          disabled={!inCall && (!target.trim() || isEmergencyTarget || phone.registrationStatus !== "REGISTERED")}
           className={`w-full py-3 rounded-xl text-sm font-semibold text-white flex items-center justify-center gap-2 transition ${
             inCall
               ? "bg-rose-600 hover:bg-rose-700"
@@ -389,6 +414,9 @@ export function DialerView({ accountCode, numbers, activeCli, onSwitchCli, phone
                 </button>
               ))}
             </div>
+            <p className="mt-3 text-[11px] text-slate-500">
+              Emergency Disclosure: Wi-Fi VoIP does not support 112/911 emergency calling.
+            </p>
           </div>
         </div>
       </section>

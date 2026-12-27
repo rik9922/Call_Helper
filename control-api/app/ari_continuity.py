@@ -35,6 +35,7 @@ from app.router_logic import (
     complete_cdr,
     get_daily_real_pstn_used_seconds,
     get_pstn_allowlist,
+    normalize_ip_address,
     record_failover,
 )
 from app.signaling_ws import hub
@@ -94,6 +95,8 @@ class ContinuityCall:
     leg_b_id: str = ""
     leg_c_id: str = ""
     leg_a_codec: str = ""
+    orig_public_ip: str | None = None
+    term_public_ip: str | None = None
     ip_leg_id: str = ""
     carrier_leg_id: str = ""
     created_at: datetime = field(default_factory=_now_utc)
@@ -128,6 +131,7 @@ class AriContinuityOrchestrator:
         self._last_error = ""
         self._http: httpx.AsyncClient | None = None
         self._reachable_contacts: dict[str, set[str]] = {}
+        self._endpoint_contact_ips: dict[str, str] = {}
         self._observed_endpoints: set[str] = set()
 
     @property
@@ -138,6 +142,11 @@ class AriContinuityOrchestrator:
         if not self._connected or endpoint not in self._observed_endpoints:
             return None
         return len(self._reachable_contacts.get(endpoint, ())) > 0
+
+    def get_endpoint_contact_ip(self, endpoint: str) -> str | None:
+        if not self._connected:
+            return None
+        return self._endpoint_contact_ips.get(endpoint)
 
     def _on_contact_status_change(self, ev: dict[str, Any]) -> None:
         res = str((ev.get("endpoint") or {}).get("resource") or "")
@@ -150,8 +159,16 @@ class AriContinuityOrchestrator:
         bucket = self._reachable_contacts.setdefault(res, set())
         if cstatus in ("Created", "Reachable", "NonQualified", "Updated"):
             bucket.add(uri)
+            ip = normalize_ip_address(ci.get("via_addr"))
+            if not ip and "@" in uri:
+                host = uri.split("@", 1)[1].split(";", 1)[0].rstrip(">")
+                ip = normalize_ip_address(host)
+            if ip:
+                self._endpoint_contact_ips[res] = ip
         elif cstatus in ("Removed", "Unreachable"):
             bucket.discard(uri)
+            if not bucket:
+                self._endpoint_contact_ips.pop(res, None)
 
     def status(self) -> dict[str, Any]:
         settings = get_settings()
@@ -218,6 +235,7 @@ class AriContinuityOrchestrator:
                     self._connected = True
                     self._last_error = ""
                     self._reachable_contacts.clear()
+                    self._endpoint_contact_ips.clear()
                     self._observed_endpoints.clear()
                     with suppress(Exception):
                         await self._client().post(
@@ -291,11 +309,14 @@ class AriContinuityOrchestrator:
                 with conn.transaction():
                     conn.execute(
                         """
-                        INSERT INTO call_sessions (call_session_id, caller_account, callee_account, signaling_mode, disposition)
-                        VALUES (%s, %s, %s, 'ari_stasis', 'ROUTED')
+                        INSERT INTO call_sessions (
+                            call_session_id, caller_account, callee_account, signaling_mode,
+                            orig_public_ip, disposition
+                        )
+                        VALUES (%s, %s, %s, 'ari_stasis', %s::inet, 'ROUTED')
                         ON CONFLICT (call_session_id) DO NOTHING
                         """,
-                        (call.call_session_id, call.caller_account, call.callee_account),
+                        (call.call_session_id, call.caller_account, call.callee_account, call.orig_public_ip),
                     )
         except Exception as exc:
             logger.warning("call_sessions start failed err=%s", exc)
@@ -363,6 +384,7 @@ class AriContinuityOrchestrator:
                         call.rescue_reason or "MIDCALL_IP_LOSS_ARI_RESCUE",
                         call.fallback_number,
                         call.fallback_dial,
+                        term_public_ip=call.term_public_ip,
                     )
                     if updated is not None:
                         ip_sec = _elapsed_sec(call.ip_answered_at, call.ip_ended_at)
@@ -454,10 +476,13 @@ class AriContinuityOrchestrator:
                     conn.execute(
                         """
                         UPDATE call_sessions
-                        SET ended_at = NOW(), disposition = %s
+                        SET ended_at = NOW(),
+                            disposition = %s,
+                            orig_public_ip = COALESCE(%s::inet, orig_public_ip),
+                            term_public_ip = COALESCE(%s::inet, term_public_ip)
                         WHERE call_session_id = %s
                         """,
-                        (disposition, call.call_session_id),
+                        (disposition, call.orig_public_ip, call.term_public_ip, call.call_session_id),
                     )
                     is_midcall_rescue = bool(call.rescued and call.ip_answered_at is not None)
                     extra_meta = {
@@ -477,6 +502,8 @@ class AriContinuityOrchestrator:
                         cost_info["total_billsec"],
                         carrier_billsec_override=cost_info["carrier_billsec"] if call.rescued else None,
                         extra_metadata=extra_meta,
+                        orig_public_ip=call.orig_public_ip,
+                        term_public_ip=call.term_public_ip,
                     )
         except Exception as exc:
             logger.warning("DB finalize failed call_id=%s err=%s", call.call_id, exc)
@@ -568,6 +595,10 @@ class AriContinuityOrchestrator:
 
         session_id = f"cs_ari_{uuid.uuid4().hex[:12]}"
         codec = await self._ari_get_var(chan_id, "CHANNEL(audionativeformat)")
+        raw_src_ip = await self._ari_get_var(chan_id, "PJSIP_HEADER(read,X-CallHelper-Source-IP)")
+        if not raw_src_ip:
+            raw_src_ip = await self._ari_get_var(chan_id, "CHANNEL(pjsip,remote_addr)")
+        orig_ip = normalize_ip_address(raw_src_ip)
 
         call = ContinuityCall(
             call_id=call_id,
@@ -580,6 +611,7 @@ class AriContinuityOrchestrator:
             max_call_seconds=max_secs,
             leg_a_id=chan_id,
             leg_a_codec=codec,
+            orig_public_ip=orig_ip,
         )
         self._calls[call_id] = call
         self._chan_to_call[chan_id] = (call_id, "legA")
@@ -664,6 +696,9 @@ class AriContinuityOrchestrator:
             codec = await self._ari_get_var(call.leg_a_id, "CHANNEL(audionativeformat)")
             if codec:
                 call.leg_a_codec = codec
+            legb_remote = normalize_ip_address(await self._ari_get_var(chan_id, "CHANNEL(pjsip,remote_addr)"))
+            if legb_remote:
+                call.term_public_ip = legb_remote
             call.ip_answered_at = _now_utc()
             call.ip_leg_id = f"leg_ip_{uuid.uuid4().hex[:12]}"
 
@@ -937,6 +972,9 @@ class AriContinuityOrchestrator:
             call.rescued = True
             call.rescuing = False
             call.leg_c_id = chan_id
+            legc_remote = normalize_ip_address(await self._ari_get_var(chan_id, "CHANNEL(pjsip,remote_addr)"))
+            if legc_remote:
+                call.term_public_ip = legc_remote
             call.carrier_answered_at = now
             call.rescue_ms = max(0, int((now - (call.rescue_started_at or now)).total_seconds() * 1000))
             call.carrier_leg_id = f"leg_fb_{uuid.uuid4().hex[:12]}"

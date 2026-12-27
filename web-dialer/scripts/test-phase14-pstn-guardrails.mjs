@@ -95,7 +95,10 @@ function runAst(cmd) {
 
 async function loginFresh(page, account, password) {
   await page.goto(BASE_URL, { waitUntil: "domcontentloaded" });
-  await page.evaluate(() => window.localStorage.clear());
+  await page.evaluate(async () => {
+    await fetch("/api/auth/session", { method: "DELETE" }).catch(() => {});
+    window.localStorage.clear();
+  });
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForSelector("#auth-identifier", { timeout: 15000 });
   await page.fill("#auth-identifier", account);

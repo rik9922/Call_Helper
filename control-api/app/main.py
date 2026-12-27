@@ -306,6 +306,7 @@ class RouteResolveRequest(BaseModel):
     override_cli: str | None = None
     call_id: str | None = None
     log_cdr: bool = True
+    orig_ip: str | None = None
 
 
 class CdrFailoverRequest(BaseModel):
@@ -313,6 +314,7 @@ class CdrFailoverRequest(BaseModel):
     reason: str = Field(..., min_length=1, max_length=64)
     fallback_target: str = Field(..., min_length=1, max_length=64)
     fallback_sip_target: str | None = None
+    term_public_ip: str | None = None
 
 
 class CdrCompleteRequest(BaseModel):
@@ -320,6 +322,18 @@ class CdrCompleteRequest(BaseModel):
     disposition: Literal["ANSWERED", "NO_ANSWER", "BUSY", "FAILED"]
     duration_sec: int = Field(default=0, ge=0)
     billsec: int = Field(default=0, ge=0)
+    orig_public_ip: str | None = None
+    term_public_ip: str | None = None
+
+
+class ConsentRecordRequest(BaseModel):
+    policy_version: str = Field(..., min_length=1, max_length=32)
+    consent_type: Literal[
+        "dpdp_data_processing",
+        "emergency_112_disclosure",
+        "cdr_retention_notice",
+    ]
+    granted: bool
 
 
 class GuestLinkCreateRequest(BaseModel):
@@ -724,6 +738,136 @@ def revoke_device(
 @app.get("/api/v1/auth/me")
 def me(sub: dict[str, Any] = Depends(get_current_subscriber)) -> dict[str, Any]:
     return _serialize_subscriber(sub)
+
+
+@app.get("/api/v1/auth/consent")
+def list_my_consents(
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT id, policy_version, consent_type, granted, ip_address, user_agent, recorded_at
+        FROM subscriber_consents
+        WHERE subscriber_id = %s
+        ORDER BY recorded_at DESC
+        LIMIT 100
+        """,
+        (sub["id"],),
+    ).fetchall()
+    return [{**r, "id": str(r["id"])} for r in rows]
+
+
+@app.post("/api/v1/auth/consent", status_code=status.HTTP_201_CREATED)
+def record_my_consent(
+    payload: ConsentRecordRequest,
+    request: Request,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    client_ip = _client_ip(request)[:64]
+    ua = (request.headers.get("user-agent") or "")[:255] or None
+    row = conn.execute(
+        """
+        INSERT INTO subscriber_consents (subscriber_id, policy_version, consent_type, granted, ip_address, user_agent)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        RETURNING id, policy_version, consent_type, granted, ip_address, user_agent, recorded_at
+        """,
+        (sub["id"], payload.policy_version, payload.consent_type, payload.granted, client_ip, ua),
+    ).fetchone()
+    return {**row, "id": str(row["id"])}
+
+
+@app.get("/api/v1/auth/export")
+def export_my_data(
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    """DPDP Act 2023 Section 11 portable self-service data export (strictly row-scoped)."""
+    acct = sub["account_code"]
+    sip_user = sub["sip_username"]
+    sip_alias = f"{acct}-sip"
+    sub_id = sub["id"]
+
+    numbers = conn.execute(
+        """
+        SELECT id, number_e164, number_type, label, is_default_cli, pool_status, is_active, claimed_at, last_used_at, created_at
+        FROM virtual_numbers
+        WHERE subscriber_id = %s
+        ORDER BY created_at ASC
+        """,
+        (sub_id,),
+    ).fetchall()
+    devices = conn.execute(
+        """
+        SELECT id, device_key, device_label, platform, revoked_at, created_at
+        FROM devices
+        WHERE subscriber_id = %s
+        ORDER BY created_at DESC
+        """,
+        (sub_id,),
+    ).fetchall()
+    push_rows = conn.execute(
+        """
+        SELECT id, device_id, platform, fcm_token, app_version, active, updated_at
+        FROM device_push_tokens
+        WHERE account = %s
+        ORDER BY updated_at DESC
+        """,
+        (acct,),
+    ).fetchall()
+    consents = conn.execute(
+        """
+        SELECT id, policy_version, consent_type, granted, ip_address, user_agent, recorded_at
+        FROM subscriber_consents
+        WHERE subscriber_id = %s
+        ORDER BY recorded_at DESC
+        """,
+        (sub_id,),
+    ).fetchall()
+    cdrs = conn.execute(
+        """
+        SELECT id, call_id, caller_account, caller_cli, callee_raw, callee_normalized,
+               route_decision, attempted_route, final_route, failover_reason, failover_ms,
+               cost_per_min_inr, estimated_cost_inr, disposition, duration_sec, billsec,
+               started_at, ended_at, orig_public_ip, term_public_ip
+        FROM call_detail_records
+        WHERE (
+              caller_account IN (%s, %s, %s)
+              OR callee_normalized IN (%s, %s)
+              OR caller_cli IN (SELECT number_e164 FROM virtual_numbers WHERE subscriber_id = %s)
+              OR callee_normalized IN (SELECT number_e164 FROM virtual_numbers WHERE subscriber_id = %s)
+        )
+        ORDER BY id DESC
+        LIMIT 500
+        """,
+        (acct, sip_user, sip_alias, acct, sip_user, sub_id, sub_id),
+    ).fetchall()
+    for c in cdrs:
+        c["cost_per_min_inr"] = float(c["cost_per_min_inr"])
+        c["estimated_cost_inr"] = float(c["estimated_cost_inr"])
+
+    return {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "dpdp_notice": "DPDP Act 2023 self-service data export (scoped strictly to authenticated subscriber).",
+        "subscriber": _serialize_subscriber(sub),
+        "virtual_numbers": [{**r, "id": str(r["id"])} for r in numbers],
+        "devices": [{**r, "id": str(r["id"])} for r in devices],
+        "push_tokens": [
+            {
+                "id": str(r["id"]),
+                "device_id": r["device_id"],
+                "platform": r["platform"],
+                "token_preview": f"{r['fcm_token'][:6]}...{r['fcm_token'][-4:]}" if r.get("fcm_token") and len(r["fcm_token"]) > 12 else "***",
+                "app_version": r["app_version"],
+                "active": r["active"],
+                "updated_at": r["updated_at"],
+            }
+            for r in push_rows
+        ],
+        "consents": [{**r, "id": str(r["id"])} for r in consents],
+        "cdrs": cdrs,
+    }
 
 
 @app.get("/api/v1/auth/sip-credentials")
@@ -1154,11 +1298,21 @@ def route_resolve_get(
     call_id: str | None = Query(default=None),
     log_cdr: bool = Query(default=True),
     asterisk: bool = Query(default=False),
+    orig_ip: str | None = Query(default=None),
     _internal: None = Depends(require_internal_token),
     conn: Connection = Depends(get_conn),
 ) -> dict[str, Any]:
     with conn.transaction():
-        result = resolve_route(conn, target, caller, override_cli, call_id, log_cdr, asterisk_mode=asterisk)
+        result = resolve_route(
+            conn,
+            target,
+            caller,
+            override_cli,
+            call_id,
+            log_cdr,
+            asterisk_mode=asterisk,
+            orig_ip=orig_ip,
+        )
     http_err = result.pop("_http_error", None)
     if http_err:
         raise HTTPException(status_code=http_err["status_code"], detail=http_err["detail"])
@@ -1179,6 +1333,7 @@ def route_resolve_post(
             payload.override_cli,
             payload.call_id,
             payload.log_cdr,
+            orig_ip=payload.orig_ip,
         )
     http_err = result.pop("_http_error", None)
     if http_err:
@@ -1376,6 +1531,7 @@ def mark_cdr_failover(
             payload.reason,
             payload.fallback_target,
             payload.fallback_sip_target,
+            term_public_ip=payload.term_public_ip,
         )
     if updated is None:
         raise HTTPException(status_code=404, detail=f"No CDR found for call_id={payload.call_id}")
@@ -1391,7 +1547,15 @@ def finalize_cdr(
     conn: Connection = Depends(get_conn),
 ) -> dict[str, Any]:
     with conn.transaction():
-        updated = complete_cdr(conn, payload.call_id, payload.disposition, payload.duration_sec, payload.billsec)
+        updated = complete_cdr(
+            conn,
+            payload.call_id,
+            payload.disposition,
+            payload.duration_sec,
+            payload.billsec,
+            orig_public_ip=payload.orig_public_ip,
+            term_public_ip=payload.term_public_ip,
+        )
     if updated is None:
         raise HTTPException(status_code=404, detail=f"No CDR found for call_id={payload.call_id}")
     updated["cost_per_min_inr"] = float(updated["cost_per_min_inr"])

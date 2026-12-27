@@ -71,8 +71,28 @@
 
 ---
 
-## 4. Honestly Remaining External / Multi-Hardware Gates
-- **Gate 9 (Authorized PSTN / UL-VNO Track):** Externally gated — requires written Indian telecom counsel opinion, executed UL-VNO/NSO MOU or DoT Sandbox `G.S.R. 905(E)` order, DigiLocker eKYC, mandatory `112` disclosure, and ≥1-year WORM CDR retention.
+## 4. Phase 5B / 14 Re-Verification & Gate 9 Software Compliance Prep (`v1.7.0-gate9-compliance-prep`)
+- **Phase 5B (`android-real-device-call-test.mjs` on POCO F4 5G `22021211RI`, Android 14, `ABSENT,ABSENT`):** **4/4 PASS** (updated cookie-session cleanup + Gate 8 ARI rescue acceptance on Test 4):
+  - Test 1 (`1001 -> 1002`, `ROUTE_FREE_IP`): `ice=connected`, `audio/opus`, `rtt=1ms/25ms`, `loss=0%`, CDR `361` `billsec=6`, `₹0.0000`.
+  - Test 2 (`1002 -> +919800000001`, `peered_voip`): `ice=connected`, `audio/opus`, `rtt=13ms`, `loss=0%`, CDR `362` `billsec=5`, `₹0.0000`.
+  - Test 3 (`1002 -> +919999000001`, CLI switch to `1002` + restore): `ice=connected`, `audio/opus`, `rtt=15ms`, `loss=0%`, CDR `363` `billsec=5`, `₹0.3500/min`.
+  - Test 4 (`svc wifi disable 2s -> enable`): Gate 8 ARI continuity rescued `legA` in **`18 ms`** (`MIDCALL_IP_LOSS_ARI_RESCUE -> ROUTE_FAILOVER_CARRIER`), CDR `364` `ANSWERED`, `billsec=6`.
+- **Phase 14 (`test-phase14-pstn-guardrails.mjs` strictly against local `mock-carrier` `172.28.0.40:5060`):** **4/4 PASS** (`infra/.env` restored to `TRUNK_MODE=mock` immediately afterward):
+  - UI badge `"Live PSTN (Allowlist Protected)"`, non-allowlisted `+919999888877` API `403` (CDR `365`) & `+919999000003` live SIP block (CDR `366`).
+  - Direct allowlisted `ROUTE_REAL_PSTN` (`+919999000001`, CDR `367`, `billsec=6`, `₹0.0350`), IP-OFF failover (`+918000001002 -> +919999000002`, CDR `368`, `failover_ms=14ms`, `real_pstn=true`, `billsec=6`).
+  - Hard cutoff `Dial(..., L(15000))` (`config.py` enforces `ge=15`) auto-terminated without hanging up after **`15,026 ms`** (CDR `369`, `billsec=15`, `0` active channels).
+- **Phase 15 (`test-phase15-fcm-deep-doze.mjs`):** Updated cookie-session cleanup (`DELETE /api/auth/session`); `PUSH_PROVIDER=disabled` retained as local default.
+- **Gate 9 Software Compliance Controls (100% local, ₹0):**
+  - **`DEF-18` (`orig_public_ip` / `term_public_ip`):** Kamailio stamps `X-CallHelper-Source-IP: $si` after `EDGE_HARDEN`; Asterisk passes `orig_ip` to `/api/v1/route/resolve` and ARI; `_resolve_term_ip()` reads in-memory ARI `ContactStatusChange` IPs (fixed nonexistent `ps_contacts` SQL query). Live proof: **9/9** post-change CDRs (`370`–`378`) populate `orig_public_ip` (`172.28.0.1` via OrbStack NAT), **7/9** populate `term_public_ip` (`172.28.0.40`, `172.28.0.70`, `127.0.0.1`; WebRTC `.invalid` contacts without `via_addr` remain `NULL`).
+  - **DoT `no CLIR`:** `resolve_caller_cli()` forbids `"anonymous"` / `"restricted"` / `"private"` / `"withheld"` (HTTP `403 CLIR_FORBIDDEN` / Asterisk `ROUTE_CLIR_BLOCKED`).
+  - **Emergency `112` Safety:** Blocked in `control-api` (`ROUTE_EMERGENCY_NATIVE_REQUIRED`, zero CDR rows), Asterisk dialplan (`[from-internal]` & `[from-guest]`), `web-dialer` (`data-testid="emergency-112-banner"`, `Call Now` disabled), and Android APK (`Intent.ACTION_DIAL` native dialer handoff + `lintDebug assembleDebug` installed on POCO F4 5G).
+  - **DPDP Act 2023 & WORM CDR CLI:** Alembic `0007_gate9_compliance_prep` (`subscriber_consents`), `GET/POST /api/v1/auth/consent`, row-scoped `GET /api/v1/auth/export`, and `python -m app.export_worm_cdrs` (`WORM_VERIFY_OK records=263 orig_ip=9 term_ip=7 sha256=5b64b0d010bfa542...`).
+- **Full Regression at `v1.7.0-gate9-compliance-prep`:** `pytest` **`60/60`** (`1.44s`), `kamailio -c` OK, `verify_phase1_sip.py` **`4/4`**, `verify_pstn_trunk.py` PASS, `test_security_phase17.py` PASS, `web-dialer` `eslint`+`tsc` PASS, `webrtc-call-test.mjs` **`7/7`**, `test_gate8_ari_rescue_trials.py` **`10/10`** (`avg=15.9ms`, `max=21ms`), Android `lintDebug assembleDebug` PASS.
+
+---
+
+## 5. Honestly Remaining External / Multi-Hardware Gates
+- **Gate 9 (Commercial PSTN / UL-VNO Activation):** Externally gated — software controls are prepped locally, but live commercial interconnect requires written Indian telecom counsel opinion, executed UL-VNO/NSO MOU or DoT Sandbox `G.S.R. 905(E)` order, DigiLocker eKYC, and ≥1-year WORM CDR archival hosting.
 - **Multi-OEM Doze Matrix:** Currently verified on 1 physical OEM (POCO F4 5G, Android 14). Samsung OneUI, Pixel, and Android 8–12 (API 26–32) physical devices still needed before public release.
 - **1-hour battery soak & WAN-unplugged 2nd physical phone:** Requires a second physical Android handset and dedicated 1-hr measurement window.
 - **External SRTP 50-call WebRTC load & CERT-In empanelled VAPT:** Requires Linux HA VPS deployment with expanded RTP port range (`10000-10400`).
