@@ -1,0 +1,184 @@
+# Call_Helper Gate 10 — Production Linux VPS HA Deployment Template (x86_64 / arm64)
+# Copy secrets to a KMS-injected .env file (never commit real secrets).
+# Key differences vs. local OrbStack Mac lab:
+#   - Asterisk :8088 (ARI) and :8089 (WSS) are strictly internal (ZERO public host bindings).
+#   - Caddy terminates public WebPKI TLS 1.3 on :443 for REST + JSON/WSS signaling.
+#   - Native Linux networking preserves real client source IPs for Kamailio pike/fail2ban.
+#   - control-api runs with WEB_CONCURRENCY=2 backed by Redis distributed rate limiting.
+
+networks:
+  callhelper_internal:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  postgres_ha_data:
+  redis_ha_data:
+  caddy_data:
+  caddy_config:
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_ha_data:/var/lib/postgresql/data
+    networks:
+      callhelper_internal:
+        ipv4_address: 172.30.0.10
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_ha_data:/data
+    networks:
+      callhelper_internal:
+        ipv4_address: 172.30.0.15
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  coturn:
+    image: coturn/coturn:4.19.2-debian
+    restart: unless-stopped
+    environment:
+      TURN_REALM: ${TURN_REALM}
+      TURN_AUTH_SECRET: ${TURN_AUTH_SECRET}
+      EXTERNAL_MEDIA_IP: ${EXTERNAL_MEDIA_IP}
+    ports:
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      - "5349:5349/tcp"
+      - "49160-49400:49160-49400/udp"
+    networks:
+      callhelper_internal:
+        ipv4_address: 172.30.0.50
+
+  asterisk-core:
+    build:
+      context: ../asterisk-core
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SIP_DOMAIN: ${SIP_DOMAIN}
+      HOST_LAN_IP: ${EXTERNAL_MEDIA_IP}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      ASTERISK_ARI_USER: ${ASTERISK_ARI_USER}
+      ASTERISK_ARI_PASS: ${ASTERISK_ARI_PASS}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
+      TRUNK_MODE: ${TRUNK_MODE:-mock}
+      PSTN_ALLOWLIST_CSV: ${PSTN_ALLOWLIST_CSV:-}
+      PSTN_MAX_CALL_SECONDS: ${PSTN_MAX_CALL_SECONDS:-180}
+    # Strictly internal signaling ports (no 8088/8089/5060 published externally)
+    ports:
+      - "10000-10400:10000-10400/udp"
+    networks:
+      callhelper_internal:
+        ipv4_address: 172.30.0.30
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  kamailio:
+    image: ghcr.io/kamailio/kamailio:6.1.6-trixie
+    restart: unless-stopped
+    depends_on:
+      asterisk-core:
+        condition: service_healthy
+    ports:
+      - "5061:5061/tcp"
+      - "8443:8443/tcp"
+    volumes:
+      - ../kamailio/kamailio.cfg:/etc/kamailio/kamailio.cfg:ro
+      - ../kamailio/tls.cfg:/etc/kamailio/tls.cfg:ro
+    networks:
+      callhelper_internal:
+        ipv4_address: 172.30.0.20
+
+  control-api:
+    build:
+      context: ../../control-api
+      dockerfile: Dockerfile
+      target: prod
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      WEB_CONCURRENCY: "2"
+      REDIS_URL: redis://172.30.0.15:6379/0
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_HOST: 172.30.0.10
+      POSTGRES_PORT: "5432"
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-15}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
+      PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET}
+      SIP_DERIVATION_KEY: ${SIP_DERIVATION_KEY}
+      SIP_KEY_VERSION: ${SIP_KEY_VERSION:-1}
+      TRUSTED_PROXIES: 172.30.0.80
+      CONTROL_API_ENABLE_DOCS: "false"
+      ASTERISK_ARI_URL: http://172.30.0.30:8088
+      ASTERISK_ARI_USER: ${ASTERISK_ARI_USER}
+      ASTERISK_ARI_PASS: ${ASTERISK_ARI_PASS}
+      ARI_CONTINUITY_ENABLED: "true"
+      ARI_RTP_SILENCE_MS: ${ARI_RTP_SILENCE_MS:-2500}
+      REGISTRATION_MODE: invite_only
+      REGISTRATION_INVITE_CODE: ${REGISTRATION_INVITE_CODE}
+      PUSH_PROVIDER: ${PUSH_PROVIDER:-disabled}
+      TRUNK_MODE: ${TRUNK_MODE:-mock}
+    networks:
+      callhelper_internal:
+        ipv4_address: 172.30.0.60
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      control-api:
+        condition: service_healthy
+    environment:
+      PUBLIC_DOMAIN: ${SIP_DOMAIN}
+      PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET}
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile.prod:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      callhelper_internal:
+        ipv4_address: 172.30.0.80

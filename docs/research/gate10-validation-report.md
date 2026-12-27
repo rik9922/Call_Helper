@@ -1,0 +1,78 @@
+# Call_Helper — Gate 10 Validation & Full Phase/Gate Re-Verification Report
+
+- **Date (UTC):** 2026-12-27
+- **Baseline:** `28ba591` (`main`), following tags `v1.1.0-gate4-foundation` → `v1.5.0-gate8-ari-rescue`
+- **Hardware Under Test:** macOS Apple Silicon (OrbStack `linux/arm64`, 9 containers) + SIM-less **POCO F4 5G** (`22021211RI`, Android 14, `gsm.sim.state=ABSENT,ABSENT`, Wi-Fi `192.168.1.37`)
+- **Mode Flags:** `TRUNK_MODE=mock`, `PUSH_PROVIDER=disabled`, `NETWORK_MODE=lan` (₹0 local stack, zero SMS OTP)
+
+---
+
+## 1. Full Re-Verification Matrix (Phases 0–17 & Gates 4–8)
+
+| Area | Verification Command / Script | Result | Raw Evidence |
+|---|---|---|---|
+| **Phase 0 / TLS & Env** | `openssl x509` SAN + `git ls-files` secrets | **PASS** | SAN covers `localhost`, `127.0.0.1`, `192.168.1.38`, `100.108.98.67`; `0` tracked secrets |
+| **Phase 1 SIP Lab** | `verify_phase1_sip.py` + `kamailio -c` | **PASS (4/4)** | `config file ok`; REGISTER `1001`/`1001-sip`/`1002-sip` `200 OK`; IP `200 OK`; Carrier `200 OK` & `486 Busy Here` |
+| **Phase 2 / Gate 4 Control API** | `control-api-test pytest -q` + `pip-audit` | **PASS (54/54)** | `54 passed, 1 warning in 1.39s`; `No known vulnerabilities found` (`0` CVEs) |
+| **Phase 3 / 4.5 WebRTC** | `eslint`, `tsc`, `npm audit`, `webrtc-call-test.mjs` | **PASS (7/7)** | `0` lint/TS/audit issues; `1001↔1002` `rtt=0-1ms` `loss=0%`; `+919800000001` `₹0.0000`; dynamic `1004`; Ed25519 UI; `0` console errors |
+| **Phase 5A / Gate 6 Offline LAN** | `lan_peer.py --selftest`, `test_lan_webrtc.mjs`, `test-gate6-offline-lan.mjs` | **PASS** | Python TLS `75.7 ms`, **6/6** attacks `403`; 2-browser `0` WAN requests; POCO F4 ↔ Mac zero `adb reverse`, discovered `1,638 ms`, **8/8** attacks `403`, call `1,637 ms`, `0` lost, `0` Asterisk channels |
+| **Phase 6 Auto-Failover** | `test-phase6-failover.mjs` | **PASS (3/3)** | A: `ROUTE_FREE_IP` (`0%` loss, `₹0.0000`, CDR `335`); B: `ip_online=false` via `ContactStatusChange`, `failover_ms=11 ms` (`0%` loss, `₹0.0292`, CDR `336`); C: `ROUTE_MOCK_CARRIER` (CDR `337`) |
+| **Phase 7 Guest Link** | `test-phase7-guest-link.mjs` | **PASS** | `975 ms` load, `5,993 ms` connect, `0%` loss, `ROUTE_GUEST_WEB_IP` (`₹0.0000`, CDR `333`), `guest_*` purged, HTTP `410` |
+| **Phase 8 TURN Relay** | `test-phase8-turn-relay.mjs` | **PASS** | `setup=6,330 ms`; both sides `relay ↔ host` via `turn:192.168.1.38:3478`, `0%` loss, `59` Coturn log lines (`CREATE_PERMISSION`, `CHANNEL_BIND`, relay usage) |
+| **Phase 9 PSTN Guardrails** | `verify_pstn_trunk.py` | **PASS** | `trunk_mode=mock`, `L(${LIMIT_MS})`, `sub-check-pstn-allowlist`, `Hangup(21)`, `rtp_timeout=30` |
+| **Phase 10 Native Android APK** | `./gradlew lintDebug assembleDebug` + `test-android-apk-locked-ring.mjs` | **PASS** | Build **`749 ms`**; woke locked phone in **`564 ms`** (`Dozing → Awake`), Core-Telecom registered (`voip=true`), `rtt=0ms`, `loss=0%`, CDR `339` (`ROUTE_FREE_IP`, `6s`, `₹0.0000`) |
+| **Phase 11 Economics** | `economics_model.py` + `test_economics_model.py` | **PASS (6/6)** | `6 passed in 0.02s` |
+| **Phase 12–17 Security** | `test_security_phase17.py` + Edge `:8444` + Proxy checks | **PASS** | Unauth Kamailio `INVITE` → `403 Forbidden` (`0` ch); `15060/8089/5060/8080` strictly `127.0.0.1`; Caddy `:8444` `/health=200` `/route/resolve=404`; Web proxy `/continuity/status=404` |
+| **Gate 5 & 7 Resilience/FSM** | `test-gate5-android-resilience.mjs` | **PASS** | Zero `adb reverse`; Early `CANCEL` **`101 ms`**; `ICE_RESTART_COMPLETE` **`3,674 ms`** (`9,958 ms` total); `tx=650 rx=148`; CDR `341` (`ANSWERED`, `13s`, `₹0.0000`); strict FIFO `path_transition_events` |
+| **Gate 8 ARI Continuity (`DEF-13`)** | `test_gate8_ari_rescue_trials.py` + `test-gate8-ari-rescue.mjs` | **PASS (10/10 + HW)** | Stress: **`10/10 PASS`**, `avg_rescue_ms=13.1`, `max_rescue_ms=17`, `0` ch. Real POCO F4: permanent Wi-Fi kill → `"Backup line connectedARI Rescue · 21 ms"` in **`2,941 ms`**, `deltaRx=+57`, CDR `352` (`ip_webrtc 5s ₹0.0000` + `pstn_fallback 1s ₹0.0058`), full CEL + `ARI_RESCUE` FSM row, `0` ch |
+
+### Issues Found & Fixed During Re-Verification (`28ba591`)
+1. **ARI codec mismatch on `legB`/`legC`:** Originating `PJSIP/1002` from ARI without `formats` offered `ulaw,alaw,opus` against an Opus `legA` on ARM64 Debian (no `codec_opus.so`), causing an unnecessary re-INVITE during Phase 10 locked-screen answer. Fixed by passing `formats="opus"` on PJSIP `legB`/`legC` originates when `legA` negotiates Opus.
+2. **Stale Phase 8 & 10 test scripts:** Updated `test-phase8-turn-relay.mjs` (`DELETE /api/auth/session` + close extra tabs) and `test-android-apk-locked-ring.mjs` (`MainActivity --es debug_action` instead of direct `start-foreground-service` on `exported="false"` service).
+3. **Observability:** Added `reachable_contacts` to `GET /api/v1/continuity/status` and confirmed live `ContactStatusChange` tracking.
+
+---
+
+## 2. Gate 10 Benchmarks — Load, Chaos, Backup/Restore DR & Device Footprint
+
+### 2.1 50-Concurrent-Call Load & API Burst (`test_gate10_load_50_concurrent.py`)
+- **Scope note:** Uses `50` simultaneous `Local/601@from-internal ↔ 600@from-internal` calls (`100` active channels, `0` external RTP ports). External PJSIP/WebRTC SRTP load testing requires expanding `rtp.conf` beyond `10000-10099` (`>200` ports) on the Linux HA VPS.
+- **Originate:** **`50/50 ok`** in **`1,078.7 ms`** (`peak_channels=100`, `sustained_calls=100` after `10 s`, `post_teardown_channels=0`)
+- **Concurrent API burst (50 parallel `/api/v1/route/resolve`):** **`50/50 HTTP 200`**, `p50=40.3 ms`, `p95=47.6 ms`, `max=48.1 ms`
+- **Peak-load container footprint:**
+
+| Container | CPU % (multi-core) | Memory Usage | % of 7.85 GiB |
+|---|---:|---:|---:|
+| `callhelper-asterisk-core` | `140.81%` | `88.68 MiB` | `1.10%` |
+| `callhelper-control-api` | `0.16%` | `89.66 MiB` | `1.12%` |
+| `callhelper-kamailio` | `0.11%` | `27.51 MiB` | `0.34%` |
+| `callhelper-postgres` | `0.05%` | `69.40 MiB` | `0.86%` |
+| `callhelper-redis` | `0.51%` | `12.08 MiB` | `0.15%` |
+| `callhelper-coturn` | `0.02%` | `16.57 MiB` | `0.21%` |
+| `callhelper-edge` | `0.00%` | `20.36 MiB` | `0.25%` |
+
+### 2.2 Chaos & Recovery Drills (`test_gate10_chaos_and_backup_drill.py`)
+- **Scenario 14 (`control-api` restart + stale-`ROUTED` reaper):** **PASS** — `health_ms=510.0`, `ari_reconnect_ms=1,023.4`, synthetic 15-min stale row reaped to `FAILED|true`.
+- **Scenario 15 (`asterisk-core` restart + automatic ARI reconnect):** **PASS** — `asterisk_ready_ms=2,569.0`, `ari_auto_reconnect_ms=2,595.6` (zero manual restart), `verify_phase1_sip.py` passed immediately afterward.
+
+### 2.3 PostgreSQL Backup & Restore DR Drill
+- **Result:** **PASS** — `dump_bytes=213,667`, `restore_ms=701.4`, **`9/9` tables exact match**:
+  `subscribers=3`, `virtual_numbers=12`, `private_enum_records=12`, `call_detail_records=241`, `call_sessions=29`, `call_legs=33`, `call_cel_events=106`, `path_transition_events=14`, `alembic_version=1`.
+
+### 2.4 Real Android Memory Footprint (POCO F4 5G)
+- `dumpsys meminfo com.callhelper.wifiphone`: **`TOTAL PSS: 77,277 KB (~75.5 MiB)`**, `TOTAL RSS: 167,296 KB (~163.4 MiB)`, `SWAP PSS: 4,980 KB` *(meets `<150 MiB` PSS target)*.
+
+---
+
+## 3. Linux VPS HA Bundle (`infra/deploy-linux-ha/`)
+- [docker-compose.ha.yml](../../infra/deploy-linux-ha/docker-compose.ha.yml) — validated with `docker compose config` (`HA_COMPOSE_OK`); Asterisk `:8088`/`:8089` strictly internal, `WEB_CONCURRENCY=2`, native Linux IPs for Kamailio `pike`/`fail2ban`.
+- [Caddyfile.prod](../../infra/deploy-linux-ha/Caddyfile.prod) — public WebPKI TLS 1.3, HSTS, strict endpoint allowlist (blocks `/route/resolve`, `/cdrs/complete`, `/continuity/*`, `/push/*`).
+- [RUNBOOK_BACKUP_AND_RECOVERY.md](../../infra/deploy-linux-ha/RUNBOOK_BACKUP_AND_RECOVERY.md) — WORM backup/restore, `rotate_sip_keys.py` procedure, rollback, and pre-CERT-In VAPT checklist.
+
+---
+
+## 4. Honestly Remaining External / Multi-Hardware Gates
+- **Gate 9 (Authorized PSTN / UL-VNO Track):** Externally gated — requires written Indian telecom counsel opinion, executed UL-VNO/NSO MOU or DoT Sandbox `G.S.R. 905(E)` order, DigiLocker eKYC, mandatory `112` disclosure, and ≥1-year WORM CDR retention.
+- **Multi-OEM Doze Matrix:** Currently verified on 1 physical OEM (POCO F4 5G, Android 14). Samsung OneUI, Pixel, and Android 8–12 (API 26–32) physical devices still needed before public release.
+- **1-hour battery soak & WAN-unplugged 2nd physical phone:** Requires a second physical Android handset and dedicated 1-hr measurement window.
+- **External SRTP 50-call WebRTC load & CERT-In empanelled VAPT:** Requires Linux HA VPS deployment with expanded RTP port range (`10000-10400`).

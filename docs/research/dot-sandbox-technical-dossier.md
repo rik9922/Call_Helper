@@ -175,3 +175,21 @@ Before onboarding any external human user or enabling real domestic PSTN breakou
 - **DoT Unified License — Virtual Network Operator (UL-VNO) Guidelines** (`https://dot.gov.in`)
 - **Digital Personal Data Protection Act, 2023 (DPDP Act)** — MeitY, Government of India
 - **IETF RFC 3261** (SIP), **RFC 3327** (`Path`), **RFC 3551** (RTP/G.711), **RFC 6116** (ENUM), **RFC 7118** (SIP over WebSocket), **RFC 8445** (ICE), **RFC 8656** (TURN) (`https://datatracker.ietf.org`)
+
+---
+
+## 9. Gates 4–10 Architecture & Verification Addendum (`2026-12-27`)
+
+Following the Stage 1–3 architecture program, **Gates 4, 5, 6, 7, 8, and 10** were implemented and verified on macOS Apple Silicon (`linux/arm64`) plus a real SIM-less **POCO F4 5G** (`22021211RI`, Android 14). Full raw metrics are recorded in [gate10-validation-report.md](gate10-validation-report.md).
+
+| Gate | Local Tag | Key Capabilities & Closures | Highlight Evidence |
+|---|---|---|---|
+| **Gate 4** | `v1.1.0-gate4-foundation` | Redis distributed rate limiting, Alembic migrations, Tink Ed25519 (API 26–36), `HttpOnly` cookie auth, advisory-lock PSTN budget | `0` CVEs, `20`-thread PSTN race `1/20` allowed (`0 s` overspend) |
+| **Gate 5** | `v1.2.0-gate5-resilience` | Kamailio `:8443/ws` fronting (Asterisk `:8089` loopback-only), Caddy `:8444` JSON/WSS edge, `NetworkCallback` + `restartIce()`, Early `CANCEL` | `CANCEL` **`101 ms`**, `ICE_RESTART_COMPLETE` **`3,674 ms`** |
+| **Gate 6** | `v1.3.0-gate6-offline-lan` | `NsdManager` mDNS/DNS-SD + Ed25519-signed SDP/DTLS fingerprint verifier, strict `mkcert` TLS (zero `ssl=False`) | Discovery `1,638 ms`, **8/8** HTTP `403` attacks rejected, direct Opus call `1,637 ms` |
+| **Gate 7** | `v1.4.0-gate7-adaptive-fsm` | Deterministic EWMA Path-Selection FSM (`3 s` degrade / `15 s` upgrade hysteresis), silence guard, strict FIFO Android queue | `54` pytest pass; strict FIFO `path_transition_events`, `0` spurious recoveries |
+| **Gate 8** | `v1.5.0-gate8-ari-rescue` | Production ARI Stasis Continuity Orchestrator (`DEF-13`), split-leg CEL/CDR billing, `formats="opus"`, `ContactStatusChange` tracking, honest `"Backup line connected"` UI | **10/10** stress (`avg 13.1 ms`); real POCO F4 permanent Wi-Fi kill rescued in **`2,941 ms` wall / `21 ms` swap**, `ip_webrtc ₹0.0000` + `pstn_fallback ₹0.0058`, `0` active channels |
+| **Gate 10** | `v1.6.0-gate10-validation` | 50-concurrent-call load bench, Chaos Scenarios 14 & 15, Postgres `pg_dump`/restore drill, Linux HA deployment bundle (`infra/deploy-linux-ha/`) | **50/50** calls (`1,078.7 ms`, `100` ch), API `p95=47.6 ms`, DR **`9/9`** tables exact match (`701.4 ms`), Android PSS **`75.5 MiB`** |
+
+> **Gate 9 Status (Externally Gated):** Live commercial PSTN/UL-VNO interconnect (`TRUNK_MODE=real_sip`) remains disabled by default pending written Indian telecom counsel sign-off, UL-VNO/NSO MOU or DoT Regulatory Sandbox (`G.S.R. 905(E)`) order, DigiLocker eKYC, and CERT-In VAPT.
+
