@@ -163,6 +163,7 @@ class AriContinuityOrchestrator:
             "active_calls": len(self._calls),
             "total_sessions": self._total_sessions,
             "total_rescues": self._total_rescues,
+            "reachable_contacts": {k: len(v) for k, v in self._reachable_contacts.items() if v},
             "last_error": self._last_error,
         }
 
@@ -614,15 +615,18 @@ class AriContinuityOrchestrator:
 
         # Originate legB (supports PJSIP/... and Local/... for isolated tests)
         endpoint = dial_target if "/" in dial_target else f"PJSIP/{dial_target}"
+        orig_params: dict[str, Any] = {
+            "endpoint": endpoint,
+            "app": APP_NAME,
+            "appArgs": f"legB,{call_id}",
+            "callerId": f"CallHelper <{call.resolved_cli}>",
+            "timeout": 6,
+        }
+        if endpoint.startswith("PJSIP/") and "opus" in (codec or "").lower():
+            orig_params["formats"] = "opus"
         orig_resp = await self._client().post(
             "/ari/channels",
-            params={
-                "endpoint": endpoint,
-                "app": APP_NAME,
-                "appArgs": f"legB,{call_id}",
-                "callerId": f"CallHelper <{call.resolved_cli}>",
-                "timeout": 6,
-            },
+            params=orig_params,
         )
         if orig_resp.status_code not in (200, 201):
             logger.warning("legB originate failed call_id=%s status=%d body=%s", call_id, orig_resp.status_code, orig_resp.text[:160])
@@ -868,15 +872,18 @@ class AriContinuityOrchestrator:
         if is_opus and legc_dial.endswith("@kamailio-trunk"):
             legc_dial = legc_dial.replace("@kamailio-trunk", "@kamailio-trunk-opus")
 
+        legc_params: dict[str, Any] = {
+            "endpoint": legc_dial,
+            "app": APP_NAME,
+            "appArgs": f"legC,{call.call_id}",
+            "callerId": f"CallHelper {call.resolved_cli} <{call.resolved_cli}>",
+            "timeout": 30,
+        }
+        if legc_dial.startswith("PJSIP/") and is_opus:
+            legc_params["formats"] = "opus"
         orig_resp = await self._client().post(
             "/ari/channels",
-            params={
-                "endpoint": legc_dial,
-                "app": APP_NAME,
-                "appArgs": f"legC,{call.call_id}",
-                "callerId": f"CallHelper {call.resolved_cli} <{call.resolved_cli}>",
-                "timeout": 30,
-            },
+            params=legc_params,
         )
         if orig_resp.status_code not in (200, 201):
             logger.error("ARI backup originate failed call_id=%s status=%d", call.call_id, orig_resp.status_code)

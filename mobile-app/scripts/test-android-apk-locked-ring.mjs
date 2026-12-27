@@ -119,6 +119,7 @@ async function main() {
 
   // Confirm zero adb reverse is needed (remove any prior reverse tunnels for pure Wi-Fi proof)
   try { adb(serial, ["reverse", "--remove-all"]); } catch {}
+  try { execFileSync("docker", ["exec", "callhelper-asterisk-core", "asterisk", "-rx", "database deltree registrar/contact"], { encoding: "utf8" }); } catch {}
   adb(serial, ["shell", "svc", "wifi", "enable"]);
   adb(serial, ["shell", "svc", "power", "stayon", "false"]);
   adb(serial, ["shell", "input", "keyevent", "KEYCODE_WAKEUP"]);
@@ -128,17 +129,16 @@ async function main() {
   try { adb(serial, ["shell", "am", "force-stop", "com.callhelper.wifiphone"]); } catch {}
   await new Promise((r) => setTimeout(r, 800));
 
-  // Launch native APK and trigger auto-login over direct Wi-Fi HTTPS + WSS (mkcert rootCA)
-  adb(serial, ["shell", "am", "start", "-n", "com.callhelper.wifiphone/.ui.MainActivity"]);
-  await new Promise((r) => setTimeout(r, 1500));
+  // Launch native APK and trigger auto-login via MainActivity (CallForegroundService is exported=false)
   adb(serial, [
     "shell",
     "am",
-    "start-foreground-service",
+    "start",
     "-n",
-    "com.callhelper.wifiphone/.telecom.CallForegroundService",
-    "-a",
-    "com.callhelper.wifiphone.ACTION_AUTO_LOGIN",
+    "com.callhelper.wifiphone/.ui.MainActivity",
+    "--es",
+    "debug_action",
+    "auto_login",
     "--es",
     "server_host",
     macIp,
@@ -185,6 +185,7 @@ async function main() {
     const deskPage = await ctx.newPage();
     await deskPage.goto(BASE_URL, { waitUntil: "domcontentloaded" });
     await deskPage.evaluate(() => window.localStorage.clear());
+    await deskPage.evaluate(() => fetch("/api/auth/session", { method: "DELETE", credentials: "same-origin" }).catch(() => {}));
     await deskPage.reload({ waitUntil: "domcontentloaded" });
     await deskPage.waitForSelector("#auth-identifier", { timeout: 15000 });
     await deskPage.fill("#auth-identifier", "1001");
@@ -238,15 +239,16 @@ async function main() {
       if (wokeFromInviteMs >= 0 && telecomSeen) break;
       await new Promise((r) => setTimeout(r, 150));
     }
-    // Answer immediately (before Phase 6's 6-second IP ring timeout!), then inspect dumpsys telecom
+    // Answer immediately via MainActivity debug intent (CallForegroundService is exported=false)
     adb(serial, [
       "shell",
       "am",
-      "start-foreground-service",
+      "start",
       "-n",
-      "com.callhelper.wifiphone/.telecom.CallForegroundService",
-      "-a",
-      "com.callhelper.wifiphone.ACTION_ANSWER",
+      "com.callhelper.wifiphone/.ui.MainActivity",
+      "--es",
+      "debug_action",
+      "answer",
     ]);
     dumpsysTelecom = adb(serial, ["shell", "dumpsys", "telecom"]);
     const totalFromClickMs = Date.now() - tCall;
@@ -303,6 +305,9 @@ async function main() {
     await ctx.close();
   } finally {
     await browser.close().catch(() => {});
+    try {
+      adb(serial, ["shell", "am", "start", "-n", "com.callhelper.wifiphone/.ui.MainActivity", "--es", "debug_action", "stop_service"]);
+    } catch {}
   }
 }
 

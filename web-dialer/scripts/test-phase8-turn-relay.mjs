@@ -73,6 +73,7 @@ async function loginFresh(page, account, password, label) {
   await page.bringToFront().catch(() => {});
   await page.goto(BASE_URL, { waitUntil: "domcontentloaded" });
   await page.evaluate(() => window.localStorage.clear());
+  await page.evaluate(() => fetch("/api/auth/session", { method: "DELETE", credentials: "same-origin" }).catch(() => {}));
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForSelector("#auth-identifier", { timeout: 15000 });
   await page.fill("#auth-identifier", account);
@@ -131,6 +132,11 @@ async function main() {
 
     const androidCtx = androidBrowser.contexts()[0];
     const androidPage = await androidCtx.newPage();
+    for (const p of androidCtx.pages()) {
+      if (p !== androidPage && p.url().startsWith(BASE_URL)) {
+        await p.close().catch(() => {});
+      }
+    }
     await androidPage.bringToFront().catch(() => {});
     const cdp = await androidCtx.newCDPSession(androidPage);
     await cdp.send("Security.enable");
