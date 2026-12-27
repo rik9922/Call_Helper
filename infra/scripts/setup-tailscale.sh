@@ -98,7 +98,7 @@ if [[ "${MODE}" == "tailscale" ]]; then
   echo "  WebRTC Dialer:  https://${TS_IP}:3000"
   echo "  Guest Links:    https://${TS_IP}:3000/c/<token>"
   echo "  Asterisk WSS:   wss://${TS_IP}:8089/ws"
-  echo "  Kamailio SIP:   ${TS_IP}:5060 (UDP/TCP) | ${TS_IP}:5061 (TLS)"
+  echo "  Kamailio SIP:   ${TS_IP}:5061 (TLS) | 127.0.0.1:5060 (loopback-only)"
   echo "  STUN/TURN:      stun:${TS_IP}:3478 | turn:${TS_IP}:3478"
   echo "  rootCA.pem:     $(mkcert -CAROOT)/rootCA.pem"
 else

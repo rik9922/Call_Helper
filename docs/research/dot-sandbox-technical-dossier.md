@@ -1,10 +1,10 @@
 # DoT Regulatory Sandbox Technical Dossier — Call_Helper SIM-less Wi-Fi Calling Platform
 
-- **Date:** 2026-12-26
+- **Date:** 2026-12-27
 - **Regulatory Framework:** **Telecommunications (Regulatory Sandbox) Rules, 2026** *(notified by DoT on October 21, 2026 under Section 56 read with Section 27 of the Telecommunications Act, 2023)*
 - **Track:** Regulatory Submission Dossier | Experimental Isolated Network Lab Evidence | Pre-Sandbox Hardened Candidate
 - **Applicant Category (Target):** Eligible Indian startup / company / Indian national / DST-recognized R&D institution *(portal application fee: ₹10,000; initial validity: up to 24 months, extendable up to 12 months per review)*
-- **Repository Baseline:** `Call_Helper` (`v0.4.5-hardened-lab` → `v0.15.0-fcm-deep-doze` → **`v1.0.0-sandbox-candidate`**)
+- **Repository Baseline:** `Call_Helper` (`v0.4.5-hardened-lab` → `v0.15.0-fcm-deep-doze` → `6cf7b51` → **`v1.0.0-sandbox-candidate`**)
 
 ---
 
@@ -36,15 +36,15 @@ flowchart TD
     end
 
     subgraph Edge["Network & Signaling Edge (Hardened)"]
-        PROXY["Next.js Allowlist Proxy (/api/v1/push/incoming-call = 404)"]
-        KAM["Kamailio 6.1 SIP Proxy + TLS/WSS + pike/htable Anti-Flood"]
+        PROXY["Next.js proxy.ts Allowlist + X-Proxy-Secret (/route/resolve, /push/* = 404)"]
+        KAM["Kamailio 6.1 SIP Proxy + TLS/WSS (EDGE_HARDEN + pike/htable*)"]
         COTURN["Coturn 4.19 STUN/TURN (SSRF denied-peer-ip + Quotas)"]
     end
 
     subgraph Core["B2BUA Core & 3-Tier Control Plane"]
-        AST["Asterisk 22 B2BUA (direct_media=no, Opus FEC, JB Adaptive, rtp_timeout=30)"]
-        API["control-api FastAPI (Tier 1 Public RL | Tier 2 User JWT | Tier 3 X-Internal-Token)"]
-        DB["PostgreSQL 16 (MD5 ps_auths, Subscribers, DID Pool, ENUM, Push Tokens, CDRs)"]
+        AST["Asterisk 22 B2BUA (Auth Registrar, Reject-Only Trunk Context, Opus FEC, rtp_timeout=30)"]
+        API["control-api FastAPI (Non-Root, Tier 1 Public RL | Tier 2 User JWT | Tier 3 X-Internal-Token)"]
+        DB["PostgreSQL 16 (MD5 HA1 ps_auths, Subscribers, DID Pool, ENUM, Push Tokens, CDRs)"]
     end
 
     subgraph External["Optional Free Push & Pluggable Carrier"]
@@ -81,9 +81,14 @@ flowchart TD
 ```
 
 ### Security Trust-Tier Architecture (`control-api`)
-- **Tier 1 — Public (Rate-Limited):** `/health`, `/api/v1/auth/login` (5 fails per `(account, IP)` **+** 30 fails/60s pure-IP burst ceiling), `/api/v1/auth/register`, `/api/v1/auth/ed25519/{challenge,verify}`, `GET /api/v1/guest-links/{token}`, `POST /api/v1/guest-links/{token}/accept`.
+- **Tier 1 — Public (Rate-Limited):** `/health`, `/api/v1/auth/login` (5 fails per `(account, IP)` **+** 30 fails/60s pure-IP burst ceiling), `/api/v1/auth/register` (invite-gated: `REGISTRATION_MODE=invite_only`, `MAX_SUBSCRIBERS=50`), `/api/v1/auth/ed25519/challenge` (uniform HTTP `200` for unknown/no-key accounts to prevent username enumeration), `/api/v1/auth/ed25519/verify`, `GET /api/v1/guest-links/{token}`, `POST /api/v1/guest-links/{token}/accept`.
+- **Trusted-Proxy Client IP Enforcement:** `_client_ip()` ignores `X-Forwarded-For` completely unless the immediate peer is in `TRUSTED_PROXIES` **and** the request carries a valid `X-Proxy-Secret` (`hmac.compare_digest`), injected server-side by Next.js `src/proxy.ts` (which strips any client-supplied `x-forwarded-for` / `x-proxy-secret`).
 - **Tier 2 — User JWT (Row-Scoped):** `/api/v1/cdrs*` (caller/callee scoped against cross-user IDOR), `/api/v1/numbers/*`, `/api/v1/devices/push-token*` (owner-locked), `POST /api/v1/guest-links`, `GET /api/v1/trunk/status`, `GET /api/v1/enum` (caller + `peered_voip` only).
 - **Tier 3 — Internal Only (`X-Internal-Token` via `hmac.compare_digest`):** `/api/v1/route/resolve`, `/api/v1/cdrs/{failover,complete}`, `/api/v1/enum` POST, `/api/v1/numbers/pool/reclaim`, `/api/v1/guest-links/{cleanup,{token}/complete}`, `/api/v1/push/incoming-call`. All blocked (`404`) at the Next.js proxy.
+
+### Kamailio & Asterisk Signaling Split (Double-Nonce & NAT Notes)
+- **Authoritative Digest Auth at Asterisk:** Double-challenging SIP digest authentication at both Kamailio and Asterisk causes nonce-mismatch loops on unmodified SIP user agents. Therefore, **authoritative SIP digest auth remains at Asterisk** (the sole registrar). Unauthenticated Kamailio→Asterisk relay (`C1`) is closed by removing `ip` from Asterisk `endpoint_identifier_order=auth_username,username`, routing all trunk endpoints (`kamailio-trunk*`, `peer-voip-trunk*`) to reject-only `[from-trunk-reject]` / `[from-kamailio]` (`Hangup(21)`), enforcing `override_cli` ownership in `control-api/app/numbering.py`, and running Kamailio `EDGE_HARDEN` (`remove_hf_re("^X-CallHelper-")`, method allowlist, empty-`From` rejection).
+- **Plaintext Ports & OrbStack NAT Caveat (`*`):** In hardened lab mode, plaintext ports `15060/udp` (Asterisk SIP), `5060/udp+tcp` (Kamailio SIP), and `8080/tcp` (Kamailio WS) bind strictly to `127.0.0.1` (LAN/Tailnet uses TLS `5061` and WSS `8443`/`8089`). Because macOS OrbStack NAT collapses external client IPs to `172.28.0.1`, Kamailio `pike` operates in alert-only mode (`PIKE_NAT_GATEWAY_ALERT`) for `172.28.0.1`/`127.0.0.1` to prevent self-DoS banning, while external non-NAT IPs still trigger 120s auto-bans. True per-client L3/L4 IP banning requires native Linux deployment.
 
 ---
 
@@ -105,7 +110,8 @@ All tests ran on a local ₹0 `linux/arm64` stack (macOS Apple Silicon + OrbStac
 | **Phase 13** | `v0.13.0-cross-wifi-tailscale` | Unplugged cross-Wi-Fi validation (`10.212.7.35` ↔ `192.168.1.38` via Tailscale, zero USB / `adb reverse`) | Coturn 4.19 CGNAT precedence proven (`ALLOW 0x0108` for exact `EXTERNAL_MEDIA_IP`, `DENY 403` for `100.64.0.99`, `172.28.0.10`, `169.254.169.254`); Call A `#174–#176` (`0%` loss on Asterisk); Call B forced `relay` `#177` (`13s`, `₹0.0000`, `48` Coturn lines, `0` `403`s) |
 | **Phase 14** | `v0.14.0-real-sim-validated` | ₹0 local `TRUNK_MODE=real_sip` loopback validation (masked target `+91XXXXXX0001` / `+91XXXXXX0002`, zero external signup) | Non-allowlisted `+91XXXXXX8877` / `+91XXXXXX0003` blocked (`403` / `#185–#186`); direct `ROUTE_REAL_PSTN` `#187` (`0%` loss, `6s`, `₹0.0350`); failover `#188` (`failover_ms=15 ms`, `real_pstn=true`, `6s`, `₹0.0350`, `daily_used_seconds=12`); live `L(15000)` cutoff `#189` auto-terminated at **`15,018 ms`** (`0 active channels`); `0` leaked tokens |
 | **Phase 15** | `v0.15.0-fcm-deep-doze` | Free Firebase Spark (`$0/mo`, `call-helper-lab`) FCM HTTP v1 data-only Deep-Doze wake-up | `deep=IDLE`, `mWakefulness=Dozing`, `CallForegroundService` stopped → `DIAL_CLICK`→FCM **`4,831 ms`**, FCM→`SIP REGISTER` **`767 ms`**, FCM→`INVITE` **`1,298 ms`**, Opus **`0%` loss** (`10 ms` Android RTT), CDR `#192` (`ROUTE_FREE_IP`, `6s`, `₹0.0000`), **`0` FCM/internal token leaks** |
-| **Phase 16** | `v1.0.0-sandbox-candidate` | Pure-IP burst RL, MD5 `ps_auths` (`009`), Kamailio `pike`+`htable` anti-flood, CVE audit & full regression | **`30/30` control-api pytest PASS** (`31st` spray login → `429`); **`0` plaintext passwords in `ps_auths`** (`auth_type=md5`, `32`-char HA1); Kamailio flood probe: `SENT=120 REPLIES_200=76 DROPPED=44` (`PIKE_FLOOD_DETECTED`, 120s ban); `npm audit --omit=dev`: **`0` vulnerabilities**; `eslint`/`tsc` PASS; `verify_phase1_sip.py`, `webrtc-call-test.mjs` (7/7), Phases 6/7/8, `offline-lan`, `economics_model` (`6/6`), Android `lintDebug assembleDebug` ALL PASS |
+| **Phase 16** | `6cf7b51` *(baseline on `origin/main`)* | Pure-IP burst RL, MD5 `ps_auths` (`009`), Kamailio `pike`+`htable` anti-flood, CVE audit & full regression | **`30/30` control-api pytest PASS** (`31st` spray login → `429`); **`0` plaintext passwords in `ps_auths`** (`auth_type=md5`, `32`-char HA1); Kamailio flood probe: `SENT=120 REPLIES_200=76 DROPPED=44` (`PIKE_FLOOD_DETECTED`, 120s ban); `npm audit --omit=dev`: **`0` vulnerabilities**; `eslint`/`tsc` PASS; `verify_phase1_sip.py`, `webrtc-call-test.mjs` (7/7), Phases 6/7/8, `offline-lan`, `economics_model` (`6/6`), Android `lintDebug assembleDebug` ALL PASS |
+| **Phase 17** | `v1.0.0-sandbox-candidate` | Deep-audit remediation: close `C1` unauth relay + CLI spoofing, `H1` spoof-proof XFF, `H2` OrbStack NAT-aware `pike`, `H3/M4` loopback-only plaintext ports + Asterisk `security.log`, `M1` `SIP_DERIVATION_KEY`, `M2` invite-only + cap, `M3` uniform Ed25519 challenge, `L2/L3/L5/L6` reproducible non-root prod image + `pip-audit` + security test script | **`C1` replay `INVITE nobody` → `SIP/2.0 403 Forbidden`** (`0` CDRs, `0` channels); **`H1` rotating XFF probes → `[401×5, 429×2]`** both direct `:8000` and proxied `:3000` (forged secret); **`H3/M4` `15060`/`5060`/`8080` bound to `127.0.0.1`**, LAN UDP probes `reply_received=False`; **`M1–M3` verified in `35/35` isolated `control-api-test` pytest**; **`L2/L3` `control-api` prod non-root (`UID=501`, no `pytest`), `google-services.json` `0600`**; **`L5` `pip-audit` `0` CVEs** (upgraded `cryptography==50.0.0` from `46.0.7`'s 7 advisories), **`npm audit --omit=dev` `0` vulns**; **full regressions PASS**: `verify_phase1_sip.py` (`4/4`), `verify_pstn_trunk.py`, `test_security_phase17.py`, `webrtc-call-test.mjs` (`7/7`), real POCO F4 5G Phases 6 (`failover_ms=14`), 7 (`HTTP 410`, `0` guest rows), 8 (`relay ↔ host`, `100` Coturn lines), APK direct Wi-Fi `8089` `Avail` (`205.9 ms`, zero `adb reverse`) |
 
 ---
 
@@ -126,8 +132,10 @@ Pursuant to the **Telecommunications (Regulatory Sandbox) Rules, 2026**, any san
 - **Emergency Calling (`112`) Disclosure & Device Handoff:** Every onboarding/dialer screen discloses that SIM-less Wi-Fi calling is **not** a replacement for cellular emergency calling. On handsets with a cellular radio, `112`/`100`/`101`/`108` must immediately divert to the OS native emergency dialer. Production sandbox trials must route `112` via a licensed NSO's PSAP/ERSS gateway.
 - **Lawful Interception (LI) & Immutable CDRs:** Asterisk 22 anchors all Tier 2/3 signaling and media (`direct_media=no`), supporting ETSI TS 102 232 / DoT LIM mirroring at the licensed partner PoI. `call_detail_records` logs route attempts, failovers, `billsec`, `estimated_cost_inr`, and `ROUTE_BLOCKED_PSTN` security events for **≥ 1-year post-sandbox retention** followed by certified deletion.
 - **Cybersecurity & Anti-Abuse:**
-  - `ps_auths` stores **only RFC 3261 MD5 HA1 hashes** (`password = NULL`), with HMAC-SHA256 derived secrets for dynamic/guest users.
-  - Kamailio `pike` + `htable` enforces automatic 120s bans on external SIP signaling floods (`60 req / 2 s`) while exempting internal B2BUA/trunk peers.
+  - `ps_auths` stores **only RFC 3261 MD5 HA1 hashes** (`password = NULL`), with dynamic/guest secrets derived via a dedicated **`SIP_DERIVATION_KEY`** (`v1`, isolated from `JWT_SECRET`). Note: RFC 3261 MD5 HA1 is password-equivalent (pass-the-hash) by protocol design, mitigated by enforcing TLS/WSS transport and loopback-only plaintext ports (`15060`, `5060`, `8080`).
+  - Asterisk is the sole authoritative SIP digest registrar (`endpoint_identifier_order=auth_username,username`); trunk endpoints route to reject-only `[from-trunk-reject]` / `[from-kamailio]` (`Hangup(21)`), `override_cli` enforces `virtual_numbers` ownership, and Kamailio `EDGE_HARDEN` strips spoofed `X-CallHelper-*` / `X-Route-Path` headers.
+  - Kamailio `pike` + `htable` enforces automatic 120s bans on external SIP signaling floods (`60 req / 2 s`) while alerting without self-DoS banning on the OrbStack NAT gateway (`172.28.0.1`) and loopback (`127.0.0.1`) in local dev.
+  - `control-api` runs non-root from pinned dependencies (`cryptography==50.0.0`, `0` `pip-audit` CVEs), requires `X-Proxy-Secret` + `TRUSTED_PROXIES` before trusting `X-Forwarded-For`, gates self-registration behind `REGISTRATION_MODE=invite_only` + `MAX_SUBSCRIBERS=50`, and returns uniform HTTP `200` on `ed25519/challenge`.
   - Coturn 4.19 enforces `denied-peer-ip` SSRF blocking (loopback, `169.254.0.0/16`, internal Docker & CGNAT ranges), allowing only `asterisk-core` / exact `EXTERNAL_MEDIA_IP`.
   - Dual-layer PSTN allowlist (`control-api` HTTP `403` + Asterisk `sub-check-pstn-allowlist`), `L()` per-call cutoff, `rtp_timeout=30`, and daily budget breaker.
   - Guest links use 128-bit tokens, 10-min TTL, single-use `HTTP 410 Gone`, `[from-guest]` isolation, and auto-purge.
@@ -154,7 +162,7 @@ Before onboarding any external human user or enabling real domestic PSTN breakou
 - [ ] **Lawful Interception (LI) & ≥1-Year CDR Retention:** Provision DoT LIM / ETSI TS 102 232 tap interface at the partner PoI, harden PostgreSQL backups to immutable WORM storage (≥1 year post-trial retention), and define certified cryptographic erasure SOP.
 - [ ] **DPDP Act 2023 Consent & Privacy Notice:** Publish plain-language multilingual consent flow covering metadata retention, push-token handling (Firebase Spark FCM data-only), no call recording by default, and instant account/token revocation.
 - [ ] **Formal CERT-In Empanelled VAPT:** Complete independent web/API, SIP/RTP, Android APK, and cloud/VPS penetration testing (TLS pinning, production signing keystore, OAuth/JWT rotation, DDoS/TURN scaling) before public sandbox launch.
-- [ ] **Production Infrastructure Separation:** Move off local `mkcert` / Mac OrbStack to publicly trusted CA certificates, dedicated HSM/KMS secret storage (replacing `.env`), and HA Kamailio/Asterisk/Coturn clusters.
+- [ ] **Production Infrastructure Separation & Edge Hardening (Linux VPS):** Move off local `mkcert` / Mac OrbStack to publicly trusted CA certificates, dedicated HSM/KMS secret storage (replacing `.env`), and HA Kamailio/Asterisk/Coturn clusters. On native Linux (eliminating OrbStack's `172.28.0.1` NAT collapse), enable full per-client `pike`/`fail2ban` banning on Asterisk `security.log` auth failures and place **Kamailio + `rtpengine` WSS fronting** in front of Asterisk to eliminate direct external Asterisk `:8089` exposure.
 
 ---
 

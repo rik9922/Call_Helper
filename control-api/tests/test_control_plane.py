@@ -53,7 +53,7 @@ def test_health(client: TestClient):
     assert res.json() == {"status": "ok", "service": "control-api"}
 
 
-def test_simless_password_signup_and_login(client: TestClient, cleanup_registry):
+def test_simless_password_signup_and_login(client: TestClient, cleanup_registry, invite_code):
     suffix = uuid.uuid4().hex[:6]
     acct = f"pw_{suffix}"
     email = f"{acct}@simless.local"
@@ -67,6 +67,7 @@ def test_simless_password_signup_and_login(client: TestClient, cleanup_registry)
             "display_name": "SIM-less Password User",
             "email": email,
             "password": "correct-horse-battery-staple",
+            "invite_code": invite_code,
         },
     )
     assert reg.status_code == 201, reg.text
@@ -92,7 +93,7 @@ def test_simless_password_signup_and_login(client: TestClient, cleanup_registry)
     assert sip_creds.json()["sip_username"] == acct
 
 
-def test_simless_ed25519_keypair_signup_and_challenge_login(client: TestClient, cleanup_registry):
+def test_simless_ed25519_keypair_signup_and_challenge_login(client: TestClient, cleanup_registry, invite_code):
     suffix = uuid.uuid4().hex[:6]
     acct = f"ed_{suffix}"
     cleanup_registry["accounts"].append(acct)
@@ -107,6 +108,7 @@ def test_simless_ed25519_keypair_signup_and_challenge_login(client: TestClient, 
             "account_code": acct,
             "display_name": "SIM-less Ed25519 User",
             "ed25519_public_key": pub_b64,
+            "invite_code": invite_code,
         },
     )
     assert reg.status_code == 201, reg.text
@@ -133,7 +135,7 @@ def test_simless_ed25519_keypair_signup_and_challenge_login(client: TestClient, 
     assert replay.status_code == 401
 
 
-def test_multi_number_assignment_caller_id_switch_and_pool_reclaim(client: TestClient, cleanup_registry, internal_headers):
+def test_multi_number_assignment_caller_id_switch_and_pool_reclaim(client: TestClient, cleanup_registry, internal_headers, invite_code):
     suffix = uuid.uuid4().hex[:6]
     acct = f"mn_{suffix}"
     cleanup_registry["accounts"].append(acct)
@@ -145,7 +147,7 @@ def test_multi_number_assignment_caller_id_switch_and_pool_reclaim(client: TestC
 
     reg = client.post(
         "/api/v1/auth/register",
-        json={"account_code": acct, "display_name": "Multi Number User", "password": "strong-test-password"},
+        json={"account_code": acct, "display_name": "Multi Number User", "password": "strong-test-password", "invite_code": invite_code},
     )
     assert reg.status_code == 201
     headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}

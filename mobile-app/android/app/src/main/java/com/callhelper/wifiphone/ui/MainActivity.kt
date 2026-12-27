@@ -173,13 +173,14 @@ class MainActivity : ComponentActivity() {
         }
         val dbgHost = intent?.getStringExtra("debug_ed25519_host")?.trim().orEmpty()
         val dbgAcct = intent?.getStringExtra("debug_ed25519_acct")?.trim().orEmpty()
+        val dbgInvite = intent?.getStringExtra("debug_ed25519_invite")?.trim()
         if (dbgHost.isNotBlank() && dbgAcct.isNotBlank()) {
             lifecycleScope.launch(Dispatchers.IO) {
                 runCatching {
                     val api = ControlApiClient(dbgHost)
                     val pubB64 = KeystoreEd25519.publicKeyBase64(this@MainActivity)
                     val fp = KeystoreEd25519.sha256Fingerprint(this@MainActivity)
-                    api.registerEd25519(dbgAcct, "Android Ed25519 Probe", pubB64)
+                    api.registerEd25519(dbgAcct, "Android Ed25519 Probe", pubB64, dbgInvite)
                     val nonce = api.ed25519Challenge(dbgAcct)
                     val sig = KeystoreEd25519.signNonceBase64(this@MainActivity, nonce)
                     val sub = api.ed25519Verify(dbgAcct, nonce, sig)
@@ -220,9 +221,9 @@ private fun CallHelperScreen(service: CallForegroundService) {
                     runCatching { service.loginWithEd25519(host, id) }
                 }
             },
-            onEd25519Register = { host, acct, name ->
+            onEd25519Register = { host, acct, name, invite ->
                 scope.launch(Dispatchers.IO) {
-                    runCatching { service.registerWithEd25519(host, acct, name) }
+                    runCatching { service.registerWithEd25519(host, acct, name, invite) }
                 }
             },
         )
@@ -237,12 +238,13 @@ private fun LoginView(
     statusEvent: String,
     onPasswordLogin: (String, String, String) -> Unit,
     onEd25519Login: (String, String) -> Unit,
-    onEd25519Register: (String, String, String) -> Unit,
+    onEd25519Register: (String, String, String, String?) -> Unit,
 ) {
     val context = LocalContext.current
     var host by remember { mutableStateOf(defaultHost) }
     var account by remember { mutableStateOf("1002") }
     var displayName by remember { mutableStateOf("SIM-less Android") }
+    var inviteCode by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var useEd25519 by remember { mutableStateOf(false) }
     var keyFp by remember { mutableStateOf("generating…") }
@@ -320,6 +322,14 @@ private fun LoginView(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    OutlinedTextField(
+                        value = inviteCode,
+                        onValueChange = { inviteCode = it },
+                        label = { Text("Invite Code (for signup)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     Button(
                         onClick = { onEd25519Login(host, account) },
                         enabled = host.isNotBlank() && account.isNotBlank(),
@@ -329,7 +339,7 @@ private fun LoginView(
                         Text("Sign In with Ed25519")
                     }
                     OutlinedButton(
-                        onClick = { onEd25519Register(host, account, displayName) },
+                        onClick = { onEd25519Register(host, account, displayName, inviteCode.takeIf { it.isNotBlank() }) },
                         enabled = host.isNotBlank() && account.isNotBlank(),
                         modifier = Modifier.fillMaxWidth(),
                     ) {

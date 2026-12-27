@@ -253,6 +253,7 @@ async function main() {
         display_name: "Dynamic User 1004",
         email: "1004@callhelper.local",
         password: pass1004,
+        invite_code: env.REGISTRATION_INVITE_CODE || "",
       }),
     });
     if (regRes.status !== 201) {
@@ -325,6 +326,9 @@ async function main() {
     await pageD.getByTestId("auth-method-ed25519").click();
     await pageD.fill("#auth-identifier", "edtest1");
     await pageD.fill("#auth-display-name", "Ed25519 UI Test");
+    if (env.REGISTRATION_INVITE_CODE) {
+      await pageD.fill("#auth-invite-code", env.REGISTRATION_INVITE_CODE);
+    }
     dynamicUsers.push("edtest1");
     await pageD.getByRole("button", { name: /Generate Key & Create Account/i }).click();
     await pageD.waitForFunction(() => window.__CALLHELPER_WEBRTC__?.registrationStatus === "REGISTERED", { timeout: 20000 });

@@ -60,6 +60,18 @@ class Settings:
         self.push_provider: str = os.environ.get("PUSH_PROVIDER", "disabled").strip().lower()
         self.firebase_service_account_path: str = os.environ.get("FIREBASE_SERVICE_ACCOUNT_PATH", "").strip()
         self.push_wake_wait_seconds: int = max(0, min(15, int(os.environ.get("PUSH_WAKE_WAIT_SECONDS", "7") or "7")))
+        # Phase 17 security hardening: spoof-proof proxy trust, SIP key separation, invite-only signup
+        self.trusted_proxies: set[str] = {
+            h.strip()
+            for h in os.environ.get("TRUSTED_PROXIES", "127.0.0.1,::1,172.28.0.1").split(",")
+            if h.strip()
+        }
+        self.proxy_shared_secret: str = os.environ.get("PROXY_SHARED_SECRET", "").strip()
+        self.sip_derivation_key: str = os.environ.get("SIP_DERIVATION_KEY", "").strip()
+        self.sip_key_version: int = max(1, int(os.environ.get("SIP_KEY_VERSION", "1") or "1"))
+        self.registration_mode: str = os.environ.get("REGISTRATION_MODE", "invite_only").strip().lower()
+        self.registration_invite_code: str = os.environ.get("REGISTRATION_INVITE_CODE", "").strip()
+        self.max_subscribers: int = max(1, int(os.environ.get("MAX_SUBSCRIBERS", "50") or "50"))
         self.sip_seed_passwords: dict[str, str] = {
             acct: os.environ[f"SIP_PASS_{acct}"]
             for acct in ("1001", "1002", "1003")

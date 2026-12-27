@@ -110,7 +110,7 @@ services:
       coturn:
         condition: service_started
     ports:
-      - "15060:5060/udp"
+      - "127.0.0.1:15060:5060/udp"
       - "127.0.0.1:8088:8088/tcp"
       - "8089:8089/tcp"
       - "10000-10099:10000-10099/udp"
@@ -210,10 +210,10 @@ services:
         condition: service_healthy
     command: ["-DD", "-E", "-f", "/etc/kamailio/kamailio.cfg"]
     ports:
-      - "5060:5060/udp"
-      - "5060:5060/tcp"
+      - "127.0.0.1:5060:5060/udp"
+      - "127.0.0.1:5060:5060/tcp"
       - "5061:5061/tcp"
-      - "8080:8080/tcp"
+      - "127.0.0.1:8080:8080/tcp"
       - "8443:8443/tcp"
     volumes:
       - ./kamailio/kamailio.cfg:/etc/kamailio/kamailio.cfg:ro
@@ -232,13 +232,16 @@ services:
     build:
       context: ../control-api
       dockerfile: Dockerfile
+      target: prod
     platform: linux/arm64
     container_name: callhelper-control-api
+    # Non-root user matching host UID:GID on OrbStack macOS so 0600 secrets stay readable without root
+    user: "501:20"
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
-    environment:
+    environment: &control-api-env
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -274,6 +277,13 @@ services:
       PUSH_PROVIDER: ${PUSH_PROVIDER:-disabled}
       FIREBASE_SERVICE_ACCOUNT_PATH: ${FIREBASE_SERVICE_ACCOUNT_PATH:-}
       PUSH_WAKE_WAIT_SECONDS: ${PUSH_WAKE_WAIT_SECONDS:-7}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1,::1,172.28.0.1}
+      PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET:-}
+      SIP_DERIVATION_KEY: ${SIP_DERIVATION_KEY:-}
+      SIP_KEY_VERSION: ${SIP_KEY_VERSION:-1}
+      REGISTRATION_MODE: ${REGISTRATION_MODE:-invite_only}
+      REGISTRATION_INVITE_CODE: ${REGISTRATION_INVITE_CODE:-}
+      MAX_SUBSCRIBERS: ${MAX_SUBSCRIBERS:-50}
     volumes:
       - ./secrets:/run/callhelper-secrets:ro
     ports:
@@ -286,3 +296,17 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  control-api-test:
+    profiles: ["test"]
+    build:
+      context: ../control-api
+      dockerfile: Dockerfile
+      target: test
+    platform: linux/arm64
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *control-api-env
+    networks:
+      - callnet

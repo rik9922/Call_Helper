@@ -207,6 +207,7 @@ class RegisterRequest(BaseModel):
     email: str | None = Field(default=None, max_length=160)
     password: str | None = Field(default=None, min_length=8, max_length=128)
     ed25519_public_key: str | None = Field(default=None, description="Base64 raw 32-byte Ed25519 public key")
+    invite_code: str | None = Field(default=None, max_length=128)
 
 
 class LoginRequest(BaseModel):
@@ -332,10 +333,25 @@ def _find_subscriber_by_identifier(conn: Connection, identifier: str) -> dict[st
 
 
 def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """Resolve client IP safely; never trust X-Forwarded-For unless peer is trusted AND secret matches."""
+    peer = request.client.host if request.client else "unknown"
+    settings = get_settings()
+    provided_secret = request.headers.get("x-proxy-secret", "")
+    is_trusted_proxy = (
+        peer in settings.trusted_proxies
+        and bool(settings.proxy_shared_secret)
+        and bool(provided_secret)
+        and hmac.compare_digest(provided_secret, settings.proxy_shared_secret)
+    )
+    if is_trusted_proxy:
+        fwd = request.headers.get("x-forwarded-for", "")
+        hops = [h.strip() for h in fwd.split(",") if h.strip()]
+        if hops:
+            for hop in reversed(hops):
+                if hop not in settings.trusted_proxies:
+                    return hop
+            return hops[0]
+    return peer
 
 
 def _subscriber_owns_cdr(conn: Connection, sub: dict[str, Any], cdr_row: dict[str, Any]) -> bool:
@@ -359,13 +375,27 @@ def _subscriber_owns_cdr(conn: Connection, sub: dict[str, Any], cdr_row: dict[st
 @app.post("/api/v1/auth/register", status_code=status.HTTP_201_CREATED)
 def register(payload: RegisterRequest, request: Request, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
     auth_ip_limiter.check(f"reg:{_client_ip(request)}")
+    settings = get_settings()
+    if settings.registration_mode == "invite_only":
+        expected_code = settings.registration_invite_code
+        provided_code = (payload.invite_code or "").strip()
+        if not expected_code or not provided_code or not hmac.compare_digest(provided_code, expected_code):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Valid invite code required for registration",
+            )
+    count_row = conn.execute("SELECT COUNT(*)::int AS cnt FROM subscribers").fetchone()
+    if count_row and int(count_row["cnt"]) >= settings.max_subscribers:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Subscriber capacity limit reached",
+        )
     if not payload.password and not payload.ed25519_public_key:
         raise HTTPException(
             status_code=400,
             detail="Provide either password or ed25519_public_key (zero SMS OTP).",
         )
 
-    settings = get_settings()
     pw_hash = hash_password(payload.password) if payload.password else None
     pub_key = normalize_ed25519_public_key(payload.ed25519_public_key) if payload.ed25519_public_key else None
     auth_method = "ed25519" if (pub_key and not pw_hash) else "password"
@@ -447,21 +477,21 @@ def login(payload: LoginRequest, request: Request, conn: Connection = Depends(ge
 
 @app.post("/api/v1/auth/ed25519/challenge")
 def ed25519_challenge(payload: Ed25519ChallengeRequest, request: Request, conn: Connection = Depends(get_conn)) -> dict[str, Any]:
+    """Always return HTTP 200 with identical shape to prevent username enumeration (M3)."""
     auth_ip_limiter.check(f"chal:{_client_ip(request)}")
-    sub = _find_subscriber_by_identifier(conn, payload.identifier)
-    if sub is None or not sub["ed25519_public_key"]:
-        raise HTTPException(status_code=404, detail="No Ed25519-enabled subscriber found")
-
     settings = get_settings()
     nonce = secrets.token_urlsafe(32)
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=settings.challenge_ttl_seconds)
-    conn.execute(
-        """
-        INSERT INTO auth_challenges (subscriber_id, nonce, expires_at)
-        VALUES (%s, %s, %s)
-        """,
-        (sub["id"], nonce, expires_at),
-    )
+
+    sub = _find_subscriber_by_identifier(conn, payload.identifier)
+    if sub is not None and sub["ed25519_public_key"]:
+        conn.execute(
+            """
+            INSERT INTO auth_challenges (subscriber_id, nonce, expires_at)
+            VALUES (%s, %s, %s)
+            """,
+            (sub["id"], nonce, expires_at),
+        )
     return {"nonce": nonce, "expires_at": expires_at.isoformat()}
 
 

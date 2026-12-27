@@ -100,14 +100,27 @@ auth_ip_limiter = RequestRateLimiter(max_requests=30, window_seconds=60)
 
 
 def compute_sip_md5_cred(username: str, realm: str, password: str) -> str:
-    """Compute Asterisk PJSIP RFC 3261 HA1 digest: MD5(username:realm:password)."""
+    """Compute Asterisk PJSIP RFC 3261 HA1 digest: MD5(username:realm:password).
+
+    NOTE (M1): HA1 is inherently a password-equivalent credential under RFC 3261 HTTP Digest
+    (pass-the-hash). Risk is mitigated by mandatory TLS/WSS transport, non-public Postgres,
+    and per-user derived SIP secrets isolated from JWT_SECRET.
+    """
     return hashlib.md5(f"{username}:{realm}:{password}".encode("utf-8")).hexdigest()
 
 
 def derive_sip_password(identifier: str, context: str) -> str:
-    """Deterministically derive a 24-char URL-safe SIP password via HMAC-SHA256 without storing plaintext."""
-    secret = get_settings().jwt_secret.encode("utf-8")
-    digest = hmac.new(secret, f"sip-cred:v1:{identifier}:{context}".encode("utf-8"), hashlib.sha256).digest()
+    """Deterministically derive a 24-char URL-safe SIP password via HMAC-SHA256.
+
+    Uses dedicated SIP_DERIVATION_KEY + SIP_KEY_VERSION (completely separated from JWT_SECRET
+    so rotating/leaking JWT signing keys never compromises or breaks dynamic/guest SIP creds).
+    """
+    settings = get_settings()
+    key = settings.sip_derivation_key
+    if not key:
+        raise RuntimeError("SIP_DERIVATION_KEY must be configured")
+    msg = f"sip-cred:v{settings.sip_key_version}:{identifier}:{context}".encode("utf-8")
+    digest = hmac.new(key.encode("utf-8"), msg, hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")[:24]
 
 

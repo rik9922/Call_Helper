@@ -307,10 +307,15 @@ class CallForegroundService : Service(), SipWssClient.Listener {
         finishConnectAfterAuth(host, sub, "ed25519")
     }
 
-    suspend fun registerWithEd25519(host: String, accountCode: String, displayName: String) {
+    suspend fun registerWithEd25519(
+        host: String,
+        accountCode: String,
+        displayName: String,
+        inviteCode: String? = null,
+    ) {
         apiClient.setHost(host)
         val pubB64 = KeystoreEd25519.publicKeyBase64(this)
-        val sub = apiClient.registerEd25519(accountCode, displayName, pubB64)
+        val sub = apiClient.registerEd25519(accountCode, displayName, pubB64, inviteCode)
         finishConnectAfterAuth(host, sub, "ed25519")
     }
 

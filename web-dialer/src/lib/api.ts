@@ -72,6 +72,7 @@ export const api = {
     email?: string;
     password?: string;
     ed25519_public_key?: string;
+    invite_code?: string;
   }) =>
     apiFetch<{ access_token: string; subscriber: Subscriber }>(
       "/api/v1/auth/register",

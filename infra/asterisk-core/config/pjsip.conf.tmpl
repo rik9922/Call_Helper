@@ -6,7 +6,9 @@ type=global
 user_agent=CallHelper-Asterisk-Core/22
 ; Prioritize auth_username/username before IP so proxied user calls via Kamailio
 ; match the user endpoint rather than kamailio-trunk.
-endpoint_identifier_order=auth_username,username,ip
+; Phase 17 (C1): NEVER identify callers by source IP. Kamailio relays every external packet from
+; 172.28.0.20, so IP identification would give unauthenticated callers the trunk endpoint.
+endpoint_identifier_order=auth_username,username
 
 ; ---------------- Transports ----------------
 [transport-udp]
@@ -136,7 +138,7 @@ match=172.28.0.20
 
 [kamailio-trunk]
 type=endpoint
-context=from-kamailio
+context=from-trunk-reject
 transport=transport-udp
 disallow=all
 allow=ulaw,alaw
@@ -154,7 +156,7 @@ cos_audio=5
 
 [kamailio-trunk-opus]
 type=endpoint
-context=from-kamailio
+context=from-trunk-reject
 transport=transport-udp
 disallow=all
 allow=opus,ulaw,alaw
@@ -173,7 +175,7 @@ cos_audio=5
 ; ---------------- Peered VoIP Trunks (via Kamailio -> asterisk-peer-voip) ----------------
 [peer-voip-trunk]
 type=endpoint
-context=from-kamailio
+context=from-trunk-reject
 transport=transport-udp
 disallow=all
 allow=ulaw,alaw
@@ -190,7 +192,7 @@ cos_audio=5
 
 [peer-voip-trunk-opus]
 type=endpoint
-context=from-kamailio
+context=from-trunk-reject
 transport=transport-udp
 disallow=all
 allow=opus,ulaw,alaw

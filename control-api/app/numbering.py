@@ -44,14 +44,34 @@ def normalize_number(raw: str) -> str:
 
 
 def resolve_caller_cli(conn: Connection, caller_account: str | None, override_cli: str | None = None) -> str:
-    """Return the caller's active outbound Caller ID from virtual_numbers."""
-    if override_cli:
-        return normalize_number(override_cli)
+    """Return the caller's outbound Caller ID from virtual_numbers.
+
+    A client-supplied override (X-Caller-ID header) is honored ONLY if that number is an active
+    virtual number owned by the authenticated caller; otherwise the caller's default CLI is used
+    (Phase 17: prevents Caller-ID spoofing).
+    """
     if not caller_account:
         return "anonymous"
 
     # Strip -sip companion suffix when looking up subscriber account_code
     base_account = caller_account[:-4] if caller_account.endswith("-sip") else caller_account
+    if override_cli:
+        wanted = normalize_number(override_cli)
+        owned = conn.execute(
+            """
+            SELECT vn.number_e164
+            FROM virtual_numbers vn
+            JOIN subscribers s ON s.id = vn.subscriber_id
+            WHERE (s.account_code = %s OR s.sip_username = %s)
+              AND vn.number_e164 = %s
+              AND vn.is_active = TRUE
+              AND vn.pool_status = 'active'
+            LIMIT 1
+            """,
+            (base_account, caller_account, wanted),
+        ).fetchone()
+        if owned:
+            return owned["number_e164"]
     row = conn.execute(
         """
         SELECT vn.number_e164

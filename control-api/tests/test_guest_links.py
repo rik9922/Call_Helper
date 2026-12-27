@@ -25,12 +25,17 @@ def reset_limiter():
     guest_rate_limiter.reset()
 
 
-def _create_temp_creator(client: TestClient):
+def _create_temp_creator(client: TestClient, invite_code: str):
     suffix = uuid.uuid4().hex[:6]
     acct = f"gl_{suffix}"
     reg = client.post(
         "/api/v1/auth/register",
-        json={"account_code": acct, "display_name": "Guest Link Creator", "password": "strong-test-password"},
+        json={
+            "account_code": acct,
+            "display_name": "Guest Link Creator",
+            "password": "strong-test-password",
+            "invite_code": invite_code,
+        },
     )
     assert reg.status_code == 201, reg.text
     return acct, reg.json()["access_token"]
@@ -58,8 +63,8 @@ def _cleanup_creator_and_links(acct: str):
             conn.execute("DELETE FROM subscribers WHERE account_code = %s", (acct,))
 
 
-def test_guest_link_create_accept_single_use_and_hangup_cleanup(client: TestClient, internal_headers):
-    acct, jwt_token = _create_temp_creator(client)
+def test_guest_link_create_accept_single_use_and_hangup_cleanup(client: TestClient, internal_headers, invite_code):
+    acct, jwt_token = _create_temp_creator(client, invite_code)
     try:
         headers = {"Authorization": f"Bearer {jwt_token}"}
 
@@ -130,8 +135,8 @@ def test_guest_link_create_accept_single_use_and_hangup_cleanup(client: TestClie
         _cleanup_creator_and_links(acct)
 
 
-def test_guest_link_ttl_expiry_cleanup(client: TestClient, internal_headers):
-    acct, jwt_token = _create_temp_creator(client)
+def test_guest_link_ttl_expiry_cleanup(client: TestClient, internal_headers, invite_code):
+    acct, jwt_token = _create_temp_creator(client, invite_code)
     try:
         created = client.post("/api/v1/guest-links", headers={"Authorization": f"Bearer {jwt_token}"}, json={"host": "localhost"})
         assert created.status_code == 201

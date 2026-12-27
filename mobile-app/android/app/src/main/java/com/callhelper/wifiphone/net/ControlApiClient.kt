@@ -59,11 +59,19 @@ class ControlApiClient(private var serverHost: String) {
         }
     }
 
-    fun registerEd25519(accountCode: String, displayName: String, publicKeyB64: String): SubscriberInfo {
+    fun registerEd25519(
+        accountCode: String,
+        displayName: String,
+        publicKeyB64: String,
+        inviteCode: String? = null,
+    ): SubscriberInfo {
         val body = JSONObject()
             .put("account_code", accountCode.trim())
             .put("display_name", displayName.trim().ifBlank { accountCode.trim() })
             .put("ed25519_public_key", publicKeyB64)
+            .apply {
+                if (!inviteCode.isNullOrBlank()) put("invite_code", inviteCode.trim())
+            }
             .toString()
             .toRequestBody(jsonType)
         http.newCall(Request.Builder().url("${baseUrl()}/api/v1/auth/register").post(body).build()).execute().use { resp ->

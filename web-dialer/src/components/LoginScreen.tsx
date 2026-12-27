@@ -37,6 +37,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
   const [privateKeyInput, setPrivateKeyInput] = useState("");
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -59,6 +60,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
         display_name: displayName.trim() || identifier.trim(),
         email: email.trim() || undefined,
         password,
+        invite_code: inviteCode.trim() || undefined,
       });
       setStoredToken(res.access_token);
       onAuthenticated(res.subscriber);
@@ -88,6 +90,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
         display_name: displayName.trim() || acct,
         email: email.trim() || undefined,
         ed25519_public_key: pubB64,
+        invite_code: inviteCode.trim() || undefined,
       });
       window.localStorage.setItem(`${ED25519_STORAGE_PREFIX}${acct}`, privB64);
       setStoredToken(res.access_token);
@@ -267,6 +270,20 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="alice@callhelper.local"
                   className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
+                />
+              </div>
+              <div>
+                <label htmlFor="auth-invite-code" className="block text-sm font-medium text-slate-700 mb-1">
+                  Invite Code
+                </label>
+                <input
+                  id="auth-invite-code"
+                  type="password"
+                  autoComplete="off"
+                  value={inviteCode}
+                  onChange={(e) => setInviteCode(e.target.value)}
+                  placeholder="Required in invite-only mode"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-600"
                 />
               </div>
             </>

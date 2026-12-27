@@ -23,6 +23,14 @@ def isolate_test_database():
     os.environ["DATABASE_URL"] = f"postgresql://{user}:{password}@{host}:{port}/callhelper_test"
     if not os.environ.get("INTERNAL_API_TOKEN"):
         os.environ["INTERNAL_API_TOKEN"] = secrets.token_urlsafe(24)
+    if not os.environ.get("PROXY_SHARED_SECRET"):
+        os.environ["PROXY_SHARED_SECRET"] = secrets.token_urlsafe(24)
+    if not os.environ.get("SIP_DERIVATION_KEY"):
+        os.environ["SIP_DERIVATION_KEY"] = secrets.token_urlsafe(32)
+    if not os.environ.get("REGISTRATION_INVITE_CODE"):
+        os.environ["REGISTRATION_INVITE_CODE"] = secrets.token_urlsafe(16)
+    os.environ.setdefault("REGISTRATION_MODE", "invite_only")
+    os.environ.setdefault("MAX_SUBSCRIBERS", "50")
 
     close_pool()
     reset_settings()
@@ -57,3 +65,8 @@ def reset_rate_limiters():
 @pytest.fixture
 def internal_headers() -> dict[str, str]:
     return {"X-Internal-Token": get_settings().internal_api_token}
+
+
+@pytest.fixture
+def invite_code() -> str:
+    return get_settings().registration_invite_code
