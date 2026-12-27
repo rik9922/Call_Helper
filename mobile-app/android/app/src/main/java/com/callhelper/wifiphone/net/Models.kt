@@ -80,4 +80,7 @@ data class PhoneUiState(
     val lanPort: Int = 0,
     val lanPeers: List<LanPeer> = emptyList(),
     val pairedPeerIds: Set<String> = emptySet(),
+    val activePathTier: String = "direct_ip",
+    val fsmState: String = "HEALTHY",
+    val lastTransition: String = "",
 )

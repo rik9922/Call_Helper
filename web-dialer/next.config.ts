@@ -66,6 +66,8 @@ const nextConfig: NextConfig = {
       "/api/v1/guest-links/:token([A-Za-z0-9_-]{16,})/accept",
       "/api/v1/devices/push-token",
       "/api/v1/devices/push-token/:deviceId",
+      "/api/v1/path/evaluate",
+      "/api/v1/path/transitions",
     ];
     return [
       ...allowedPaths.map((source) => ({

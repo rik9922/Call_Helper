@@ -5,6 +5,7 @@ import type {
   GuestLinkCreated,
   GuestLinkPublic,
   NumbersResponse,
+  PathTransitionEvent,
   PoolResponse,
   RouteDecision,
   RouteResolution,
@@ -188,4 +189,9 @@ export const api = {
     is_reachable?: boolean;
     description?: string;
   }) => apiFetch<EnumRecord>("/api/v1/enum", { method: "POST", body: JSON.stringify(payload) }),
+
+  getPathTransitions: (limit = 20) =>
+    apiFetch<{ account_code: string; transitions: PathTransitionEvent[] }>(
+      `/api/v1/path/transitions?limit=${encodeURIComponent(String(limit))}`
+    ),
 };

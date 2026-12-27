@@ -158,6 +158,20 @@ export interface GuestLinkAccepted extends SipCredentials {
   expires_at: string;
 }
 
+export interface PathTransitionEvent {
+  id: number;
+  call_session_id: string;
+  account_code: string;
+  from_path: string;
+  to_path: string;
+  fsm_state: string;
+  trigger_metric: string;
+  score_snapshot: Record<string, unknown>;
+  transition_ms: number;
+  outcome: string;
+  created_at: string;
+}
+
 export interface SipCredentials {
   sip_username: string;
   sip_password: string;

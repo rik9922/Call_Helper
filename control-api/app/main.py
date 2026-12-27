@@ -57,6 +57,7 @@ from app.security import (
     verify_ed25519_signature,
     verify_password,
 )
+from app.path_fsm import PathCandidate, fsm_registry, insert_path_transition
 from app.signaling_ws import router as signaling_router
 
 
@@ -1455,3 +1456,150 @@ def api_push_incoming_call(
 
 
 app.include_router(signaling_router)
+
+
+# -------------------- Gate 7: Adaptive Path-Selection FSM & Telemetry --------------------
+
+
+class PathCandidateIn(BaseModel):
+    path_tier: str
+    reachable: bool = True
+    ewma_rtt_ms: float = 0.0
+    ewma_loss_pct: float = 0.0
+    ewma_jitter_ms: float = 0.0
+    marginal_cost_inr: float = 0.0
+    security_ok: bool = True
+    battery_penalty: float = 0.0
+    destination_compat: bool = True
+    policy_allowed: bool = True
+
+
+class PathEvaluateRequest(BaseModel):
+    call_session_id: str = Field(min_length=1, max_length=64)
+    active_path: str = "direct_ip"
+    rtt_ms: float = 0.0
+    loss_pct: float = 0.0
+    jitter_ms: float = 0.0
+    network_lost: bool = False
+    rtp_silence_ms: int = 0
+    transition_ms: int = 0
+    candidates: list[PathCandidateIn] = Field(default_factory=list)
+
+
+class PathTransitionIn(BaseModel):
+    call_session_id: str = Field(min_length=1, max_length=64)
+    from_path: str = Field(min_length=1, max_length=32)
+    to_path: str = Field(min_length=1, max_length=32)
+    fsm_state: str = Field(min_length=1, max_length=32)
+    trigger_metric: str = Field(min_length=1, max_length=160)
+    score_snapshot: dict[str, Any] = Field(default_factory=dict)
+    transition_ms: int = 0
+    outcome: str = "APPLIED"
+
+
+@app.post("/api/v1/path/evaluate")
+def api_path_evaluate(
+    payload: PathEvaluateRequest,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    acct = sub["account_code"]
+    fsm = fsm_registry.get_or_create(acct, payload.call_session_id, initial_path=payload.active_path)
+    cands = [PathCandidate(**c.model_dump()) for c in payload.candidates]
+    res = fsm.step(
+        rtt_ms=payload.rtt_ms,
+        loss_pct=payload.loss_pct,
+        jitter_ms=payload.jitter_ms,
+        candidates=cands,
+        network_lost=payload.network_lost,
+        rtp_silence_ms=payload.rtp_silence_ms,
+        transition_ms=payload.transition_ms,
+    )
+    if res.transitioned:
+        with conn.transaction():
+            insert_path_transition(
+                conn,
+                call_session_id=payload.call_session_id,
+                account_code=acct,
+                from_path=res.from_path,
+                to_path=res.to_path,
+                fsm_state=res.fsm_state,
+                trigger_metric=res.trigger_metric,
+                score_snapshot=res.score_snapshot,
+                transition_ms=res.transition_ms,
+            )
+    return {
+        "call_session_id": payload.call_session_id,
+        "active_path": res.active_path,
+        "fsm_state": res.fsm_state,
+        "transitioned": res.transitioned,
+        "from_path": res.from_path,
+        "to_path": res.to_path,
+        "trigger_metric": res.trigger_metric,
+        "ewma": res.ewma,
+        "ranked_candidates": res.ranked_candidates,
+        "score_snapshot": res.score_snapshot,
+    }
+
+
+@app.post("/api/v1/path/transitions", status_code=status.HTTP_201_CREATED)
+def api_record_path_transition(
+    payload: PathTransitionIn,
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    with conn.transaction():
+        row = insert_path_transition(
+            conn,
+            call_session_id=payload.call_session_id,
+            account_code=sub["account_code"],
+            from_path=payload.from_path,
+            to_path=payload.to_path,
+            fsm_state=payload.fsm_state,
+            trigger_metric=payload.trigger_metric,
+            score_snapshot=payload.score_snapshot,
+            transition_ms=payload.transition_ms,
+            outcome=payload.outcome,
+        )
+    row["created_at"] = row["created_at"].isoformat()
+    return row
+
+
+@app.get("/api/v1/path/transitions")
+def api_list_path_transitions(
+    call_session_id: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    acct = sub["account_code"]
+    if call_session_id:
+        rows = conn.execute(
+            """
+            SELECT id, call_session_id, account_code, from_path, to_path,
+                   fsm_state, trigger_metric, score_snapshot, transition_ms, outcome, created_at
+            FROM path_transition_events
+            WHERE account_code = %s AND call_session_id = %s
+            ORDER BY created_at DESC
+            LIMIT %s
+            """,
+            (acct, call_session_id, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT id, call_session_id, account_code, from_path, to_path,
+                   fsm_state, trigger_metric, score_snapshot, transition_ms, outcome, created_at
+            FROM path_transition_events
+            WHERE account_code = %s
+            ORDER BY created_at DESC
+            LIMIT %s
+            """,
+            (acct, limit),
+        ).fetchall()
+    out = []
+    for r in rows:
+        item = dict(r)
+        item["created_at"] = item["created_at"].isoformat()
+        out.append(item)
+    return {"account_code": acct, "transitions": out}

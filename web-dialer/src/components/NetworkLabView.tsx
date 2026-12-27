@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Globe, RefreshCw, Shield, Wifi } from "lucide-react";
 import { api } from "@/lib/api";
-import type { EnumRecord } from "@/lib/types";
+import type { EnumRecord, PathTransitionEvent } from "@/lib/types";
 import type { SipPhoneApi } from "@/lib/useSipPhone";
 
 interface NetworkLabViewProps {
@@ -13,6 +13,14 @@ interface NetworkLabViewProps {
 export function NetworkLabView({ phone }: NetworkLabViewProps) {
   const [apiStatus, setApiStatus] = useState<string>("checking…");
   const [enumRecords, setEnumRecords] = useState<EnumRecord[]>([]);
+  const [transitions, setTransitions] = useState<PathTransitionEvent[]>([]);
+
+  const loadTransitions = () => {
+    api
+      .getPathTransitions(20)
+      .then((res) => setTransitions(res.transitions || []))
+      .catch(() => {});
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -32,6 +40,12 @@ export function NetworkLabView({ phone }: NetworkLabViewProps) {
       .catch(() => {
         // Ignore transient error
       });
+    api
+      .getPathTransitions(20)
+      .then((res) => {
+        if (!cancelled) setTransitions(res.transitions || []);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -190,6 +204,54 @@ export function NetworkLabView({ phone }: NetworkLabViewProps) {
             </tbody>
           </table>
         </div>
+      </section>
+
+      <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">Adaptive Path-Selection FSM & Transition Audit Log</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Deterministic EWMA monitor (3 s degrade / 15 s upgrade hysteresis, ≥2.5 s hard-drop). Scoped to your account.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={loadTransitions}
+            className="px-3 py-1.5 text-xs font-medium border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg inline-flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Refresh
+          </button>
+        </div>
+        {transitions.length === 0 ? (
+          <p className="text-xs text-slate-500">No path transitions recorded yet for this account.</p>
+        ) : (
+          <div tabIndex={0} role="region" aria-label="Adaptive Path Transitions" className="table-wrapper">
+            <table className="w-full text-sm text-left">
+              <thead>
+                <tr className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  <th className="px-3 py-2">From → To</th>
+                  <th className="px-3 py-2">FSM State</th>
+                  <th className="px-3 py-2">Trigger Metric</th>
+                  <th className="px-3 py-2">Transition</th>
+                  <th className="px-3 py-2">Outcome</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {transitions.map((t) => (
+                  <tr key={t.id}>
+                    <td className="px-3 py-2 font-mono text-xs text-slate-900">{t.from_path} → {t.to_path}</td>
+                    <td className="px-3 py-2 text-xs font-medium text-slate-700">{t.fsm_state}</td>
+                    <td className="px-3 py-2 font-mono text-[11px] text-slate-600">{t.trigger_metric}</td>
+                    <td className="px-3 py-2 font-mono text-xs text-slate-600 tabular-nums">{t.transition_ms} ms</td>
+                    <td className="px-3 py-2">
+                      <span className="inline-flex px-2 py-0.5 text-xs rounded-full bg-emerald-50 text-emerald-700">{t.outcome}</span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
     </div>
   );

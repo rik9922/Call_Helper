@@ -263,4 +263,40 @@ class ControlApiClient(private var serverHost: String) {
             // Best-effort cleanup on logout
         }
     }
+
+    fun recordPathTransition(
+        callSessionId: String,
+        fromPath: String,
+        toPath: String,
+        fsmState: String,
+        triggerMetric: String,
+        transitionMs: Int,
+        ewmaRttMs: Double,
+        ewmaLossPct: Double,
+    ): Boolean {
+        if (jwtToken.isNullOrBlank() || serverHost.isBlank()) return false
+        val snapshot = JSONObject()
+            .put("ewma_rtt_ms", ewmaRttMs)
+            .put("ewma_loss_pct", ewmaLossPct)
+        val body = JSONObject()
+            .put("call_session_id", callSessionId)
+            .put("from_path", fromPath)
+            .put("to_path", toPath)
+            .put("fsm_state", fsmState)
+            .put("trigger_metric", triggerMetric)
+            .put("transition_ms", transitionMs.coerceAtLeast(0))
+            .put("score_snapshot", snapshot)
+            .toString()
+            .toRequestBody(jsonType)
+        return runCatching {
+            executeWithRefresh { reqBuilder("/api/v1/path/transitions").post(body).build() }.use { resp ->
+                if (!resp.isSuccessful) {
+                    android.util.Log.w("ControlApiClient", "recordPathTransition HTTP ${resp.code}")
+                }
+                resp.isSuccessful
+            }
+        }.onFailure { err ->
+            android.util.Log.w("ControlApiClient", "recordPathTransition failed: ${err.message}")
+        }.getOrDefault(false)
+    }
 }

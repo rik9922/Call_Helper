@@ -543,6 +543,12 @@ private fun DialerView(service: CallForegroundService, state: PhoneUiState) {
             Column(modifier = Modifier.padding(16.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("LIVE WEBRTC TELEMETRY", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
                 Text(
+                    "Path: ${state.activePathTier} · FSM: ${state.fsmState}",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color(0xFF065F46),
+                )
+                Text(
                     "ICE: ${state.stats.iceState} · Codec: ${state.stats.codec} · RTT: ${state.stats.rttMs ?: "-"} ms",
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,

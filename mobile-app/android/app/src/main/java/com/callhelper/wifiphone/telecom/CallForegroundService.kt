@@ -26,7 +26,9 @@ import com.callhelper.wifiphone.lan.LanDiscoveryManager
 import com.callhelper.wifiphone.lan.LanPeer
 import com.callhelper.wifiphone.lan.LanSignalingServer
 import com.callhelper.wifiphone.lan.PairedPeerStore
+import com.callhelper.wifiphone.net.AdaptivePathFsm
 import com.callhelper.wifiphone.net.ControlApiClient
+import com.callhelper.wifiphone.net.PathTransitionEvent
 import com.callhelper.wifiphone.net.JsonSignalClient
 import com.callhelper.wifiphone.net.KeystoreEd25519
 import com.callhelper.wifiphone.net.NetworkMonitorHelper
@@ -50,6 +52,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Foreground Service keeping SIM-less Wi-Fi SIP/WSS signaling alive, holding
@@ -93,6 +97,13 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
     private var iceRestartStartMs: Long = 0L
     private var statsJob: Job? = null
     private var callStartMs: Long = 0L
+    private val pathFsm = AdaptivePathFsm("direct_ip")
+    private var activeCallSessionId: String = "session-init"
+    private var lastRxPackets: Long = 0L
+    private var lastRxProgressMs: Long = 0L
+    private val pendingTransitions = ArrayDeque<Pair<String, PathTransitionEvent>>()
+    private val pendingTransitionsLock = Any()
+    private val transitionFlushMutex = Mutex()
 
     private val _uiState = MutableStateFlow(PhoneUiState())
     val uiState: StateFlow<PhoneUiState> = _uiState.asStateFlow()
@@ -402,7 +413,12 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
         val creds = currentCreds ?: return
         val client = sipClient ?: return
         val cli = _uiState.value.activeCli
-        _uiState.update { it.copy(callPhase = CallPhase.OUTGOING, remoteParty = target, lastEvent = "Dialing $target…") }
+        activeCallSessionId = "cs_${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
+        pathFsm.reset("direct_ip")
+        lastRxPackets = 0L
+        lastRxProgressMs = System.currentTimeMillis()
+        flushPendingTransitions()
+        _uiState.update { it.copy(callPhase = CallPhase.OUTGOING, remoteParty = target, activePathTier = "direct_ip", fsmState = "HEALTHY", lastEvent = "Dialing $target…") }
         telecom.registerOutgoingCall(
             calleeDisplay = target,
             calleeAddress = target,
@@ -432,6 +448,11 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
             return
         }
         isAnswering = true
+        activeCallSessionId = "cs_${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
+        pathFsm.reset("direct_ip")
+        lastRxPackets = 0L
+        lastRxProgressMs = System.currentTimeMillis()
+        flushPendingTransitions()
         stopRingtone()
         cancelIncomingNotification()
         wifiLock?.acquire()
@@ -552,8 +573,12 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
 
     fun placeOfflineLanCall(peer: LanPeer, localName: String = "android-poco-lan") {
         val ctrl = lanController ?: return
+        activeCallSessionId = "lan_${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
+        pathFsm.reset("lan_p2p")
+        lastRxPackets = 0L
+        lastRxProgressMs = System.currentTimeMillis()
         _uiState.update {
-            it.copy(callPhase = CallPhase.OUTGOING, remoteParty = "${peer.name} (LAN)", lastEvent = "Direct LAN call -> ${peer.name}")
+            it.copy(callPhase = CallPhase.OUTGOING, remoteParty = "${peer.name} (LAN)", activePathTier = "lan_p2p", fsmState = "HEALTHY", lastEvent = "Direct LAN call -> ${peer.name}")
         }
         wifiLock?.acquire()
         serviceScope.launch {
@@ -611,11 +636,70 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
         startFgNotification("Signed out")
     }
 
+    private fun enqueuePathTransition(ev: PathTransitionEvent, flushNow: Boolean = true) {
+        val sid = activeCallSessionId
+        Log.i(TAG, "PATH_TRANSITION session=$sid from=${ev.fromPath} to=${ev.toPath} state=${ev.fsmState} trigger=${ev.triggerMetric} ms=${ev.transitionMs}")
+        _uiState.update {
+            it.copy(
+                activePathTier = ev.toPath,
+                fsmState = ev.fsmState,
+                lastTransition = "${ev.fromPath}→${ev.toPath} (${ev.fsmState}: ${ev.triggerMetric})",
+            )
+        }
+        synchronized(pendingTransitionsLock) {
+            if (pendingTransitions.size >= MAX_PENDING_TRANSITIONS) {
+                pendingTransitions.removeFirst()
+            }
+            pendingTransitions.addLast(sid to ev)
+        }
+        if (flushNow) {
+            flushPendingTransitions()
+        }
+    }
+
+    private fun flushPendingTransitions() {
+        serviceScope.launch {
+            transitionFlushMutex.withLock {
+                while (true) {
+                    val head = synchronized(pendingTransitionsLock) {
+                        pendingTransitions.firstOrNull()
+                    } ?: break
+                    val (sid, item) = head
+                    val ok = apiClient.recordPathTransition(
+                        callSessionId = sid,
+                        fromPath = item.fromPath,
+                        toPath = item.toPath,
+                        fsmState = item.fsmState,
+                        triggerMetric = item.triggerMetric,
+                        transitionMs = item.transitionMs,
+                        ewmaRttMs = item.ewmaRttMs,
+                        ewmaLossPct = item.ewmaLossPct,
+                    )
+                    if (!ok) {
+                        // Preserve strict FIFO ordering until connectivity returns.
+                        break
+                    }
+                    synchronized(pendingTransitionsLock) {
+                        if (pendingTransitions.firstOrNull() == head) {
+                            pendingTransitions.removeFirst()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ---- NetworkMonitorHelper.Listener ----
 
     override fun onNetworkLost() {
         Log.i(TAG, "NET_LOST observed by CallForegroundService")
-        _uiState.update { it.copy(lastEvent = "Network lost — awaiting reconnect") }
+        if (_uiState.value.callPhase == CallPhase.ESTABLISHED) {
+            val ev = pathFsm.onHardDrop("network_lost")
+            enqueuePathTransition(ev, flushNow = false)
+            _uiState.update { it.copy(lastEvent = "Network lost — awaiting reconnect") }
+        } else {
+            _uiState.update { it.copy(lastEvent = "Network lost — awaiting reconnect") }
+        }
     }
 
     override fun onNetworkRestored(transportLabel: String, switched: Boolean) {
@@ -632,6 +716,7 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
                     while (_uiState.value.regStatus != "REGISTERED" && System.currentTimeMillis() < deadline) {
                         delay(150L)
                     }
+                    flushPendingTransitions()
                     delay(200L)
                     Log.i(TAG, "ICE_RESTART_TRIGGERED transport=$transportLabel")
                     val newOffer = webrtc.restartIceOffer()
@@ -682,6 +767,8 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
                 webrtc.applyRemoteAnswerSdp(sdpAnswer)
                 val elapsed = if (iceRestartStartMs > 0L) System.currentTimeMillis() - iceRestartStartMs else -1L
                 Log.i(TAG, "ICE_RESTART_COMPLETE callId=$callId elapsedMs=$elapsed")
+                val ev = pathFsm.onRecovered("ice_restart_complete", elapsed.coerceAtLeast(0L).toInt())
+                enqueuePathTransition(ev, flushNow = true)
                 _uiState.update { it.copy(lastEvent = "ICE recovered (${elapsed}ms)") }
             }.onFailure { err ->
                 Log.w(TAG, "Failed applying re-INVITE answer: ${err.message}")
@@ -767,7 +854,16 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
         statsJob = serviceScope.launch {
             while (_uiState.value.callPhase == CallPhase.ESTABLISHED) {
                 val snap = webrtc.readStats()
-                val dur = ((System.currentTimeMillis() - callStartMs) / 1000L).toInt().coerceAtLeast(0)
+                val nowMs = System.currentTimeMillis()
+                val hasFreshRx = snap.packetsReceived > lastRxPackets
+                if (hasFreshRx) {
+                    lastRxPackets = snap.packetsReceived
+                    lastRxProgressMs = nowMs
+                }
+                val silenceMs = if (lastRxProgressMs > 0L) nowMs - lastRxProgressMs else 0L
+                val tr = pathFsm.onSample(snap.rttMs ?: 0.0, snap.packetLossPct, silenceMs, hasFreshRx)
+                if (tr != null) enqueuePathTransition(tr, flushNow = true)
+                val dur = ((nowMs - callStartMs) / 1000L).toInt().coerceAtLeast(0)
                 _uiState.update { it.copy(stats = snap, durationSec = dur) }
                 Log.d(TAG, "RTCStats ice=${snap.iceState} codec=${snap.codec} tx=${snap.packetsSent} rx=${snap.packetsReceived} rtt=${snap.rttMs}ms")
                 delay(1000L)
@@ -776,6 +872,7 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
     }
 
     private fun resetCallState(reason: String) {
+        flushPendingTransitions()
         statsJob?.cancel()
         statsJob = null
         incomingCallId = null
@@ -872,6 +969,7 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
         private const val TAG = "CallHelperService"
         private const val NOTIF_FG_ID = 1001
         private const val NOTIF_INCOMING_ID = 2001
+        private const val MAX_PENDING_TRANSITIONS = 50
         const val ACTION_ANSWER = "com.callhelper.wifiphone.ACTION_ANSWER"
         const val ACTION_DECLINE = "com.callhelper.wifiphone.ACTION_DECLINE"
         const val ACTION_HANGUP = "com.callhelper.wifiphone.ACTION_HANGUP"

@@ -25,6 +25,7 @@ import jwt
 
 from app.config import get_settings
 from app.db import init_pool
+from app.path_fsm import insert_path_transition
 from app.security import get_current_subscriber
 
 logger = logging.getLogger("callhelper.signaling")
@@ -452,6 +453,25 @@ async def signaling_websocket(ws: WebSocket) -> None:
                     payload.get("rtt_ms", ""),
                     payload.get("loss_pct", ""),
                 )
+                tr = payload.get("transition")
+                if isinstance(tr, dict) and tr.get("from_path") and tr.get("to_path"):
+                    try:
+                        pool = init_pool()
+                        with pool.connection() as conn:
+                            with conn.transaction():
+                                insert_path_transition(
+                                    conn,
+                                    call_session_id=str(raw.get("call_session_id") or "signal-ws"),
+                                    account_code=account,
+                                    from_path=str(tr["from_path"]),
+                                    to_path=str(tr["to_path"]),
+                                    fsm_state=str(tr.get("fsm_state") or "HEALTHY"),
+                                    trigger_metric=str(tr.get("trigger_metric") or "telemetry_event"),
+                                    score_snapshot=tr.get("score_snapshot") if isinstance(tr.get("score_snapshot"), dict) else {},
+                                    transition_ms=int(tr.get("transition_ms") or 0),
+                                )
+                    except Exception as exc:
+                        logger.warning("SIGNAL_TRANSITION_PERSIST_ERR err=%s", exc)
                 continue
 
             if msg_type == "call_offer":
