@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import com.google.crypto.tink.subtle.Ed25519Sign
+import com.google.crypto.tink.subtle.Ed25519Verify
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.Arrays
@@ -102,7 +103,10 @@ object KeystoreEd25519 {
         return Base64.encodeToString(rawPub, Base64.NO_WRAP)
     }
 
-    fun signNonceBase64(context: Context, nonce: String): String {
+    fun signNonceBase64(context: Context, nonce: String): String =
+        signBytesBase64(context, nonce.toByteArray(Charsets.UTF_8))
+
+    fun signBytesBase64(context: Context, payload: ByteArray): String {
         ensureKeyPair(context)
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val wrapped = Base64.decode(requireNotNull(prefs.getString(KEY_PRIV_WRAPPED_B64, null)), Base64.NO_WRAP)
@@ -115,11 +119,26 @@ object KeystoreEd25519 {
         try {
             require(seed.size == 32) { "Unexpected Ed25519 seed length: ${seed.size}" }
             val signer = Ed25519Sign(seed)
-            val sig = signer.sign(nonce.toByteArray(Charsets.UTF_8))
+            val sig = signer.sign(payload)
             return Base64.encodeToString(sig, Base64.NO_WRAP)
         } finally {
             Arrays.fill(seed, 0.toByte())
         }
+    }
+
+    fun verifyEd25519(pubKeyB64: String, payload: ByteArray, signatureB64: String): Boolean = runCatching {
+        val pubRaw = Base64.decode(pubKeyB64, Base64.NO_WRAP)
+        val sigRaw = Base64.decode(signatureB64, Base64.NO_WRAP)
+        if (pubRaw.size != 32 || sigRaw.size != 64) return false
+        Ed25519Verify(pubRaw).verify(sigRaw, payload)
+        true
+    }.getOrDefault(false)
+
+    fun peerIdHex16(context: Context): String {
+        val rawPub = ensureKeyPair(context)
+        return MessageDigest.getInstance("SHA-256").digest(rawPub)
+            .joinToString("") { "%02x".format(it) }
+            .take(16)
     }
 
     fun sha256Fingerprint(context: Context): String {

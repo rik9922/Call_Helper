@@ -20,6 +20,12 @@ import androidx.core.app.ServiceCompat
 import com.callhelper.wifiphone.BuildConfig
 import com.callhelper.wifiphone.CallHelperApp
 import com.callhelper.wifiphone.net.CallPhase
+import com.callhelper.wifiphone.lan.LanCallController
+import com.callhelper.wifiphone.lan.LanCrypto
+import com.callhelper.wifiphone.lan.LanDiscoveryManager
+import com.callhelper.wifiphone.lan.LanPeer
+import com.callhelper.wifiphone.lan.LanSignalingServer
+import com.callhelper.wifiphone.lan.PairedPeerStore
 import com.callhelper.wifiphone.net.ControlApiClient
 import com.callhelper.wifiphone.net.JsonSignalClient
 import com.callhelper.wifiphone.net.KeystoreEd25519
@@ -71,6 +77,10 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
     private var sipClient: SipWssClient? = null
     private var jsonSignalClient: JsonSignalClient? = null
     private var networkMonitor: NetworkMonitorHelper? = null
+    private var lanDiscovery: LanDiscoveryManager? = null
+    private var lanServer: LanSignalingServer? = null
+    private var lanController: LanCallController? = null
+    private var lanPeersJob: Job? = null
     private var currentCreds: SipCredentials? = null
     private var incomingCallId: String? = null
     private var incomingOfferSdp: String? = null
@@ -100,6 +110,7 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
             )
         }
         webrtc = WebRtcAudioEngine(this)
+        lanController = LanCallController(this, webrtc)
         telecom = CallTelecomManager(this)
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(
@@ -164,6 +175,32 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
             ACTION_DEBUG_HANGUP -> {
                 if (BuildConfig.DEBUG) {
                     hangupCall()
+                }
+            }
+            ACTION_LAN_START -> {
+                if (BuildConfig.DEBUG) startOfflineLan()
+            }
+            ACTION_LAN_STOP -> {
+                if (BuildConfig.DEBUG) stopOfflineLan()
+            }
+            ACTION_LAN_PAIR -> {
+                if (BuildConfig.DEBUG) {
+                    val pid = intent.getStringExtra("peer_id")?.trim().orEmpty()
+                    val pub = intent.getStringExtra("pubkey_b64")?.trim().orEmpty()
+                    val nm = intent.getStringExtra("name")?.trim().orEmpty().ifBlank { pid }
+                    if (pid.isNotBlank() && pub.isNotBlank()) pairLanPeer(pid, pub, nm)
+                }
+            }
+            ACTION_LAN_CALL -> {
+                if (BuildConfig.DEBUG) {
+                    val pid = intent.getStringExtra("peer_id")?.trim().orEmpty()
+                    val peer = _uiState.value.lanPeers.firstOrNull { it.peerId == pid }
+                        ?: _uiState.value.lanPeers.firstOrNull()
+                    if (peer != null) {
+                        placeOfflineLanCall(peer)
+                    } else {
+                        Log.w(TAG, "ACTION_LAN_CALL: no discovered peer matching '$pid'")
+                    }
                 }
             }
         }
@@ -430,6 +467,108 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
         sipClient?.hangup()
         telecom.markDisconnected(local = true)
         resetCallState("Call ended")
+    }
+
+    fun startOfflineLan(displayName: String = "android-poco-lan") {
+        if (lanServer != null) return
+        serviceScope.launch {
+            runCatching {
+                val peerId = KeystoreEd25519.peerIdHex16(this@CallForegroundService)
+                val server = LanSignalingServer(
+                    context = this@CallForegroundService,
+                    displayName = displayName,
+                    scope = serviceScope,
+                    preferredPort = 8768,
+                    requirePaired = false,
+                    onVerifiedOffer = { offer ->
+                        val fromName = offer.optString("name", offer.optString("peer_id"))
+                        _uiState.update {
+                            it.copy(callPhase = CallPhase.ESTABLISHED, remoteParty = "$fromName (LAN)", lastEvent = "Verified LAN call from $fromName")
+                        }
+                        wifiLock?.acquire()
+                        callStartMs = System.currentTimeMillis()
+                        val ans = requireNotNull(lanController).handleIncomingLanOffer(offer, displayName) { ice ->
+                            _uiState.update { s -> s.copy(stats = s.stats.copy(iceState = ice)) }
+                        }
+                        startStatsLoop()
+                        ans
+                    },
+                )
+                val port = server.start()
+                lanServer = server
+                val disc = LanDiscoveryManager(this@CallForegroundService, displayName, port)
+                disc.start()
+                lanDiscovery = disc
+                lanPeersJob?.cancel()
+                lanPeersJob = serviceScope.launch {
+                    disc.peers.collect { list ->
+                        _uiState.update { it.copy(lanPeers = list) }
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        lanActive = true,
+                        lanPeerId = peerId,
+                        lanPort = port,
+                        pairedPeerIds = PairedPeerStore.getPeerIds(this@CallForegroundService),
+                        lastEvent = "Offline LAN active ($peerId:$port)",
+                    )
+                }
+                Log.i(TAG, "OFFLINE_LAN_STARTED peerId=$peerId port=$port")
+            }.onFailure { err ->
+                Log.e(TAG, "startOfflineLan failed: ${err.message}", err)
+                _uiState.update { it.copy(lastEvent = "LAN error: ${err.message}") }
+            }
+        }
+    }
+
+    fun stopOfflineLan() {
+        lanPeersJob?.cancel()
+        lanPeersJob = null
+        lanDiscovery?.stop()
+        lanDiscovery = null
+        lanServer?.stop()
+        lanServer = null
+        _uiState.update {
+            it.copy(lanActive = false, lanPort = 0, lanPeers = emptyList(), lastEvent = "Offline LAN stopped")
+        }
+    }
+
+    fun pairLanPeer(peerId: String, pubkeyB64: String, name: String) {
+        runCatching {
+            PairedPeerStore.pair(this, peerId, pubkeyB64, name)
+            _uiState.update {
+                it.copy(
+                    pairedPeerIds = PairedPeerStore.getPeerIds(this),
+                    lastEvent = "Paired Ed25519 peer $name ($peerId)",
+                )
+            }
+            Log.i(TAG, "LAN_PEER_PAIRED peerId=$peerId name=$name")
+        }.onFailure { err ->
+            Log.w(TAG, "pairLanPeer failed: ${err.message}")
+            _uiState.update { it.copy(lastEvent = "Pair error: ${err.message}") }
+        }
+    }
+
+    fun placeOfflineLanCall(peer: LanPeer, localName: String = "android-poco-lan") {
+        val ctrl = lanController ?: return
+        _uiState.update {
+            it.copy(callPhase = CallPhase.OUTGOING, remoteParty = "${peer.name} (LAN)", lastEvent = "Direct LAN call -> ${peer.name}")
+        }
+        wifiLock?.acquire()
+        serviceScope.launch {
+            runCatching {
+                ctrl.placeDirectLanCall(peer, localName) { ice ->
+                    _uiState.update { s -> s.copy(stats = s.stats.copy(iceState = ice)) }
+                }
+                callStartMs = System.currentTimeMillis()
+                _uiState.update { it.copy(callPhase = CallPhase.ESTABLISHED, lastEvent = "Verified LAN Opus connected (${peer.name})") }
+                startStatsLoop()
+            }.onFailure { err ->
+                Log.e(TAG, "placeOfflineLanCall failed: ${err.message}", err)
+                resetCallState("LAN call error: ${err.message}")
+            }
+        }
     }
 
     fun toggleMute() {
@@ -721,6 +860,7 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
 
     override fun onDestroy() {
         stopRingtone()
+        stopOfflineLan()
         networkMonitor?.stop()
         sipClient?.disconnect()
         jsonSignalClient?.disconnect()
@@ -738,6 +878,10 @@ class CallForegroundService : Service(), SipWssClient.Listener, NetworkMonitorHe
         const val ACTION_AUTO_LOGIN = "com.callhelper.wifiphone.ACTION_AUTO_LOGIN"
         const val ACTION_DEBUG_CALL = "com.callhelper.wifiphone.ACTION_DEBUG_CALL"
         const val ACTION_DEBUG_HANGUP = "com.callhelper.wifiphone.ACTION_DEBUG_HANGUP"
+        const val ACTION_LAN_START = "com.callhelper.wifiphone.ACTION_LAN_START"
+        const val ACTION_LAN_STOP = "com.callhelper.wifiphone.ACTION_LAN_STOP"
+        const val ACTION_LAN_PAIR = "com.callhelper.wifiphone.ACTION_LAN_PAIR"
+        const val ACTION_LAN_CALL = "com.callhelper.wifiphone.ACTION_LAN_CALL"
         const val ACTION_FCM_WAKEUP = "com.callhelper.wifiphone.ACTION_FCM_WAKEUP"
         const val EXTRA_WAKEUP_CALL_ID = "wakeup_call_id"
         const val EXTRA_WAKEUP_CALLER = "wakeup_caller"

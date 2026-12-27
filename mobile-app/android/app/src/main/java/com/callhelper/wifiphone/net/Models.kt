@@ -1,5 +1,7 @@
 package com.callhelper.wifiphone.net
 
+import com.callhelper.wifiphone.lan.LanPeer
+
 data class SubscriberInfo(
     val id: String,
     val accountCode: String,
@@ -73,4 +75,9 @@ data class PhoneUiState(
     val stats: CallStatsSnapshot = CallStatsSnapshot(),
     val durationSec: Int = 0,
     val fcmStatus: String = "Offline / LAN Mode",
+    val lanActive: Boolean = false,
+    val lanPeerId: String = "",
+    val lanPort: Int = 0,
+    val lanPeers: List<LanPeer> = emptyList(),
+    val pairedPeerIds: Set<String> = emptySet(),
 )

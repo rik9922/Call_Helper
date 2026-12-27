@@ -61,6 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.callhelper.wifiphone.lan.LanCrypto
 import com.callhelper.wifiphone.net.CallPhase
 import com.callhelper.wifiphone.net.KeystoreEd25519
 import com.callhelper.wifiphone.net.PhoneUiState
@@ -182,6 +183,22 @@ class MainActivity : ComponentActivity() {
             "hangup" -> startForegroundService(Intent(this, CallForegroundService::class.java).apply {
                 action = CallForegroundService.ACTION_DEBUG_HANGUP
             })
+            "lan_start" -> startForegroundService(Intent(this, CallForegroundService::class.java).apply {
+                action = CallForegroundService.ACTION_LAN_START
+            })
+            "lan_stop" -> startForegroundService(Intent(this, CallForegroundService::class.java).apply {
+                action = CallForegroundService.ACTION_LAN_STOP
+            })
+            "lan_pair" -> startForegroundService(Intent(this, CallForegroundService::class.java).apply {
+                action = CallForegroundService.ACTION_LAN_PAIR
+                putExtra("peer_id", intent.getStringExtra("peer_id"))
+                putExtra("pubkey_b64", intent.getStringExtra("pubkey_b64"))
+                putExtra("name", intent.getStringExtra("name"))
+            })
+            "lan_call" -> startForegroundService(Intent(this, CallForegroundService::class.java).apply {
+                action = CallForegroundService.ACTION_LAN_CALL
+                putExtra("peer_id", intent.getStringExtra("peer_id"))
+            })
         }
         val dbgHost = intent?.getStringExtra("debug_ed25519_host")?.trim().orEmpty()
         val dbgAcct = intent?.getStringExtra("debug_ed25519_acct")?.trim().orEmpty()
@@ -221,6 +238,8 @@ private fun CallHelperScreen(service: CallForegroundService) {
 
     if (!state.isLoggedIn) {
         LoginView(
+            service = service,
+            state = state,
             defaultHost = state.serverHost,
             statusEvent = state.lastEvent,
             onPasswordLogin = { host, id, pw ->
@@ -246,6 +265,8 @@ private fun CallHelperScreen(service: CallForegroundService) {
 
 @Composable
 private fun LoginView(
+    service: CallForegroundService,
+    state: PhoneUiState,
     defaultHost: String,
     statusEvent: String,
     onPasswordLogin: (String, String, String) -> Unit,
@@ -367,6 +388,8 @@ private fun LoginView(
                 Text(statusEvent, fontSize = 11.sp, color = Color(0xFF475569))
             }
         }
+        Spacer(modifier = Modifier.height(14.dp))
+        OfflineLanCard(service = service, state = state)
     }
 }
 
@@ -533,11 +556,101 @@ private fun DialerView(service: CallForegroundService, state: PhoneUiState) {
             }
         }
 
+        // Gate 6: Authenticated Offline LAN (Zero-Internet P2P)
+        OfflineLanCard(service = service, state = state)
+
         // Phase 15: Background Ring Status Diagnostic Card
         BackgroundRingStatusCard(fcmStatus = state.fcmStatus)
 
         OutlinedButton(onClick = { service.logout() }, modifier = Modifier.fillMaxWidth()) {
             Text("Sign Out")
+        }
+    }
+}
+
+@Composable
+private fun OfflineLanCard(service: CallForegroundService, state: PhoneUiState) {
+    var pairingInput by remember { mutableStateOf("") }
+
+    Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
+        Column(modifier = Modifier.padding(16.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("OFFLINE LAN P2P (ZERO INTERNET)", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF64748B))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { if (state.lanActive) service.stopOfflineLan() else service.startOfflineLan() },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (state.lanActive) Color(0xFFDC2626) else Color(0xFF059669)
+                    ),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(if (state.lanActive) "Stop Offline LAN" else "Start Offline LAN")
+                }
+            }
+            if (state.lanActive) {
+                Text(
+                    "Peer ID: ${state.lanPeerId} · Port: ${state.lanPort} · Paired: ${state.pairedPeerIds.size}",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color(0xFF065F46),
+                )
+                if (state.lanPeers.isEmpty()) {
+                    Text("Scanning NSD (_callhelper._tcp.) & signed multicast…", fontSize = 11.sp, color = Color(0xFF64748B))
+                } else {
+                    for (peer in state.lanPeers) {
+                        val isPaired = state.pairedPeerIds.contains(peer.peerId)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${peer.name} ${if (isPaired) "✓" else ""}", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                Text("${peer.peerId} · ${peer.source}", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = Color(0xFF64748B))
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (!isPaired) {
+                                    OutlinedButton(onClick = { service.pairLanPeer(peer.peerId, peer.pubkeyB64, peer.name) }) {
+                                        Text("Pair", fontSize = 11.sp)
+                                    }
+                                }
+                                Button(
+                                    onClick = { service.placeOfflineLanCall(peer) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
+                                ) { Text("Call", fontSize = 11.sp) }
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = pairingInput,
+                    onValueChange = { pairingInput = it },
+                    label = { Text("Paste callhelper-lan://pair URI") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedButton(
+                    onClick = {
+                        LanCrypto.parsePairingUri(pairingInput)?.let { p ->
+                            service.pairLanPeer(p.peerId, p.pubkeyB64, p.name)
+                            pairingInput = ""
+                        }
+                    },
+                    enabled = pairingInput.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Pair from URI") }
+                if (state.callPhase == CallPhase.ESTABLISHED && !state.isLoggedIn) {
+                    Text(
+                        "LAN Call: ${state.stats.iceState} · ${state.stats.codec} · TX ${state.stats.packetsSent} / RX ${state.stats.packetsReceived}",
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Button(
+                        onClick = { service.hangupCall() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Hangup LAN Call") }
+                }
+            }
         }
     }
 }
