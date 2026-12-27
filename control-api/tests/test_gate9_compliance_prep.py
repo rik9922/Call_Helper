@@ -118,8 +118,10 @@ def test_dot_no_clir_enforcement(client: TestClient, internal_headers):
 
 
 def test_emergency_112_intercept(client: TestClient, internal_headers):
-    for code in ("112", "911", "100", "101", "102", "108", "+91112"):
+    for code in ("112", "911", "100", "101", "102", "108", "999", "+91112", "+91 112", "+911", "+112", "+91911"):
         assert is_emergency_number(code), code
+    for normal in ("1001", "1002", "1120", "+918000001001", "+919999000001", ""):
+        assert not is_emergency_number(normal), normal
 
     cid = f"pytest-g9-112-{uuid.uuid4().hex[:8]}"
     r = client.get(

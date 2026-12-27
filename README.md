@@ -26,8 +26,9 @@ Start with the complete 10-document research, audit, PoC, and ADR program:
 4. Run one-command verification:
    - Fast suite (17 checks): `python3 infra/scripts/verify_all_gates.py --mode=fast`
    - Full suite (19 checks, adds Gate 10 50-call load & Chaos/DR drill): `python3 infra/scripts/verify_all_gates.py --mode=full`
-   - Full + live Android hardware suite (24 checks, zero `adb reverse`): `python3 infra/scripts/verify_all_gates.py --mode=full --with-android`
-   - Web production build: `cd web-dialer && npm ci && npm run build`
+   - Full + native Android APK suite (24 checks, zero `adb reverse`): `python3 infra/scripts/verify_all_gates.py --mode=full --with-android`
+   - Complete suite + Chrome-CDP Phases 6–8 (27 checks, auto-tears down CDP tunnels): `python3 infra/scripts/verify_all_gates.py --mode=full --with-android --with-android-cdp`
+   - Web unit tests & production build: `cd web-dialer && npm ci && npm test && npm run build`
    - Android unit tests & APK: `cd mobile-app/android && ./gradlew testDebugUnitTest lintDebug assembleDebug` *(builds cleanly even without `mkcert`)*
 
 ## External Compliance Note

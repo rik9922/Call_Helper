@@ -52,7 +52,7 @@ EMERGENCY_NUMBERS = frozenset({"112", "911", "100", "101", "102", "108", "999"})
 def is_emergency_number(raw: str) -> bool:
     """Return True if target matches Indian/international emergency short codes."""
     compact = re.sub(r"[\s\-().]", "", raw.strip())
-    if compact.startswith("+91"):
+    if compact.startswith("+91") and len(compact) >= 6:
         compact = compact[3:]
     elif compact.startswith("+"):
         compact = compact[1:]

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { isEmergencyNumber } from "@/lib/emergency";
 import {
   Activity,
   Check,
@@ -44,15 +45,6 @@ const DIALPAD = [
   ["0", "+"],
   ["#", ""],
 ];
-
-const EMERGENCY_NUMBERS = new Set(["112", "911", "100", "101", "102", "108", "999"]);
-
-function isEmergencyNumber(raw: string): boolean {
-  let compact = raw.trim().replace(/[\s\-().]/g, "");
-  if (compact.startsWith("+91")) compact = compact.slice(3);
-  else if (compact.startsWith("+")) compact = compact.slice(1);
-  return EMERGENCY_NUMBERS.has(compact);
-}
 
 const QUICK_TARGETS = [
   { label: "1002 (IP)", value: "1002" },

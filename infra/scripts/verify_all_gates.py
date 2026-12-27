@@ -9,6 +9,8 @@ Modes:
     --mode=full:            Adds Gate 10 50-call load bench + Chaos & Postgres DR drill.
     --with-android:         Also installs the freshly built debug APK on the connected SIM-less
                             Android device (zero adb reverse) and runs live hardware checks.
+    --with-android-cdp:     Also runs Chrome-CDP hardware tests for Phases 6, 7, and 8
+                            (sets up adb reverse/forward temporarily and ALWAYS removes them).
 
 Never prints secrets or raw infra/.env values.
 """
@@ -20,6 +22,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
@@ -72,6 +75,9 @@ def _run_shell(cmd: list[str], *, cwd: Path = REPO_ROOT, timeout: int = 240, env
 
 def _tail_line(output: str, fallback: str) -> str:
     lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if ln not in ("}", "{", "]", "[", ");"):
+            return ln[:90]
     return (lines[-1] if lines else fallback)[:90]
 
 
@@ -201,6 +207,81 @@ def _check_adb_device_and_install() -> tuple[bool, str]:
     return True, f"installed APK on {len(online)} device, adb reverse empty"
 
 
+def _get_online_adb_serial() -> str | None:
+    ok_dev, _, out_dev = _run_shell(["adb", "devices"])
+    if not ok_dev:
+        return None
+    for ln in out_dev.splitlines()[1:]:
+        if "\tdevice" in ln:
+            return ln.split()[0].strip()
+    return None
+
+
+def _pick_free_cdp_port(candidates: tuple[int, ...] = (9223, 9224, 9225, 9333)) -> int:
+    for port in candidates:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _setup_android_cdp() -> tuple[bool, str, int, str]:
+    serial = _get_online_adb_serial()
+    if not serial:
+        return False, "", 0, "no online ADB device found"
+    cdp_port = _pick_free_cdp_port()
+    for port in ("3000", "8000", "8443", "8089"):
+        ok_r, _, out_r = _run_shell(["adb", "-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}"])
+        if not ok_r:
+            return False, serial, 0, f"adb reverse {port} failed: {out_r[:40]}"
+    ok_f, _, out_f = _run_shell(["adb", "-s", serial, "forward", f"tcp:{cdp_port}", "localabstract:chrome_devtools_remote"])
+    if not ok_f:
+        return False, serial, 0, f"adb forward {cdp_port} failed: {out_f[:40]}"
+    _run_shell(["adb", "-s", serial, "shell", "am", "force-stop", "com.callhelper.wifiphone"])
+    _run_shell(["adb", "-s", serial, "shell", "pm", "grant", "com.android.chrome", "android.permission.RECORD_AUDIO"])
+    _run_shell(["adb", "-s", serial, "shell", "svc", "power", "stayon", "usb"])
+    _run_shell(["adb", "-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP"])
+    _run_shell(["adb", "-s", serial, "shell", "wm", "dismiss-keyguard"])
+    _run_shell(
+        [
+            "adb", "-s", serial, "shell", "am", "start",
+            "-n", "com.android.chrome/com.google.android.apps.chrome.Main",
+            "-d", "https://localhost:3000",
+        ]
+    )
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        try:
+            with url_request.urlopen(f"http://127.0.0.1:{cdp_port}/json/version", timeout=2) as resp:
+                if resp.status != 200:
+                    time.sleep(0.5)
+                    continue
+            with url_request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=2) as resp_list:
+                targets = json.loads(resp_list.read().decode("utf-8"))
+                if any(t.get("type") == "page" for t in targets):
+                    return True, serial, cdp_port, f"CDP ready on :{cdp_port}"
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return False, serial, cdp_port, f"CDP :{cdp_port} timed out after 20s"
+
+
+def _teardown_android_cdp(serial: str, cdp_port: int = 0) -> None:
+    if not serial:
+        return
+    _run_shell(["adb", "-s", serial, "reverse", "--remove-all"])
+    if cdp_port > 0:
+        _run_shell(["adb", "-s", serial, "forward", "--remove", f"tcp:{cdp_port}"])
+    else:
+        _run_shell(["adb", "-s", serial, "forward", "--remove-all"])
+    _run_shell(["adb", "-s", serial, "shell", "svc", "power", "stayon", "false"])
+
+
 def _qualify_core_endpoints() -> None:
     _run_shell(["docker", "exec", "callhelper-asterisk-core", "asterisk", "-rx", "pjsip qualify 1001"])
     _run_shell(["docker", "exec", "callhelper-asterisk-core", "asterisk", "-rx", "pjsip qualify 1002"])
@@ -243,6 +324,10 @@ def check_hygiene_and_logs(check_adb_empty: bool = False) -> CheckResult:
     ast_remote_warns = ast_logs.count("Unknown or unavailable item requested: 'pjsip,remote_addr'")
     if ast_remote_warns > 0:
         issues.append(f"ast_remote_addr_warns={ast_remote_warns}")
+    if "The use of '_.' for an extension is strongly discouraged" in ast_logs:
+        issues.append("ast_exten_wildcard_warn")
+    if "Module 'res_adsi' has been loaded" in ast_logs:
+        issues.append("ast_res_adsi_warn")
 
     _, _, kam_logs = _run_shell(["docker", "logs", "callhelper-kamailio"])
     kam_errs = kam_logs.count("could not create Via header")
@@ -281,6 +366,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Call_Helper Master Regression Verifier")
     parser.add_argument("--mode", choices=("fast", "full"), default="fast")
     parser.add_argument("--with-android", action="store_true", help="Install debug APK and run live Android hardware checks")
+    parser.add_argument("--with-android-cdp", action="store_true", help="Run live Chrome-CDP hardware checks (Phases 6, 7, 8)")
     args = parser.parse_args()
 
     results: list[CheckResult] = []
@@ -294,7 +380,7 @@ def main() -> int:
         ("6. Phase 17 Security Probes", ["python3", "infra/scripts/test_security_phase17.py"], REPO_ROOT, None),
         ("7. Offline LAN Python Selftest", [str(REPO_ROOT / "offline-lan/.venv/bin/python"), "offline-lan/lan_peer.py", "--selftest"], REPO_ROOT, None),
         ("8. Offline LAN 2-Browser Call", ["node", "offline-lan/test_lan_webrtc.mjs"], REPO_ROOT, None),
-        ("9. Web-Dialer ESLint & TSC", ["sh", "-c", "npx eslint . && npx tsc --noEmit"], REPO_ROOT / "web-dialer", None),
+        ("9. Web-Dialer ESLint, TSC & Tests", ["sh", "-c", "npx eslint . && npx tsc --noEmit && npm test"], REPO_ROOT / "web-dialer", None),
         ("10. Web-Dialer npm audit", ["npm", "audit", "--omit=dev", "--audit-level=high"], REPO_ROOT / "web-dialer", None),
         ("11. Android Unit Tests, Lint & APK", ["./gradlew", "testDebugUnitTest", "lintDebug", "assembleDebug", "--quiet"], REPO_ROOT / "mobile-app/android", _android_env()),
         ("12. WebRTC 2-Browser Call (7/7)", ["node", "web-dialer/scripts/webrtc-call-test.mjs"], REPO_ROOT, None),
@@ -334,6 +420,33 @@ def main() -> int:
             ):
                 results.append(CheckResult(name, False, 0.0, "skipped: A0 failed"))
 
+    if args.with_android_cdp:
+        cdp_serial = ""
+        cdp_port = 0
+        try:
+            ok_cdp, cdp_serial, cdp_port, cdp_msg = _setup_android_cdp()
+            if ok_cdp:
+                cdp_env = dict(os.environ)
+                cdp_env["ANDROID_CDP_URL"] = f"http://127.0.0.1:{cdp_port}"
+                cdp_checks = [
+                    ("C1. Phase 6 Auto-Failover (CDP HW)", ["node", "web-dialer/scripts/test-phase6-failover.mjs"]),
+                    ("C2. Phase 7 1-Tap Guest Link (CDP HW)", ["node", "web-dialer/scripts/test-phase7-guest-link.mjs"]),
+                    ("C3. Phase 8 Forced TURN Relay (CDP HW)", ["node", "web-dialer/scripts/test-phase8-turn-relay.mjs"]),
+                ]
+                for name, cmd in cdp_checks:
+                    _qualify_core_endpoints()
+                    ok, dt, out = _run_shell(cmd, cwd=REPO_ROOT, timeout=240, env=cdp_env)
+                    results.append(CheckResult(name, ok, dt, _tail_line(out, "ok" if ok else "failed")))
+            else:
+                for name in (
+                    "C1. Phase 6 Auto-Failover (CDP HW)",
+                    "C2. Phase 7 1-Tap Guest Link (CDP HW)",
+                    "C3. Phase 8 Forced TURN Relay (CDP HW)",
+                ):
+                    results.append(CheckResult(name, False, 0.0, f"CDP setup failed: {cdp_msg}"[:90]))
+        finally:
+            _teardown_android_cdp(cdp_serial, cdp_port)
+
     if args.mode == "full":
         for name, cmd in [
             ("16. Gate 10 50-Call Load Bench", ["python3", "infra/scripts/test_gate10_load_50_concurrent.py"]),
@@ -342,7 +455,7 @@ def main() -> int:
             ok, dt, out = _run_shell(cmd, cwd=REPO_ROOT, timeout=300)
             results.append(CheckResult(name, ok, dt, _tail_line(out, "ok" if ok else "failed")))
 
-    results.append(check_hygiene_and_logs(check_adb_empty=args.with_android))
+    results.append(check_hygiene_and_logs(check_adb_empty=(args.with_android or args.with_android_cdp)))
 
     print("\n| Check | Status | Time | Summary |")
     print("|---|---|---|---|")
