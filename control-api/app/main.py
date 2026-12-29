@@ -2036,3 +2036,54 @@ def api_metrics(
         "dpdp_consented_subscribers": dpdp_consented_subscribers,
         "ari": ari_summary,
     }
+
+
+@app.get("/api/v1/network/summary")
+def api_network_summary(
+    sub: dict[str, Any] = Depends(get_current_subscriber),
+    conn: Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    """Row-scoped live continuity status and personal IP offload savings for the signed-in subscriber."""
+    acct = str(sub["account_code"])
+    row = conn.execute(
+        """
+        SELECT
+            COUNT(*) FILTER (WHERE disposition = 'ANSWERED') AS answered_calls,
+            COUNT(*) FILTER (
+                WHERE disposition = 'ANSWERED'
+                  AND COALESCE(final_route, route_decision) IN ('ROUTE_FREE_IP', 'ROUTE_GUEST_WEB_IP')
+            ) AS ip_free_calls,
+            COALESCE(SUM(billsec) FILTER (
+                WHERE disposition = 'ANSWERED'
+                  AND COALESCE(final_route, route_decision) IN ('ROUTE_FREE_IP', 'ROUTE_GUEST_WEB_IP')
+            ), 0) AS ip_free_seconds,
+            COUNT(*) FILTER (
+                WHERE disposition = 'ANSWERED'
+                  AND COALESCE(final_route, route_decision) IN ('ROUTE_MOCK_CARRIER', 'ROUTE_FAILOVER_CARRIER', 'ROUTE_REAL_PSTN')
+            ) AS carrier_calls
+        FROM call_detail_records
+        WHERE caller_account = %s
+        """,
+        (acct,),
+    ).fetchone()
+    answered_calls = int(row["answered_calls"] or 0)
+    ip_free_calls = int(row["ip_free_calls"] or 0)
+    ip_free_seconds = int(row["ip_free_seconds"] or 0)
+    carrier_calls = int(row["carrier_calls"] or 0)
+    my_ip_offload_ratio_pct = round((ip_free_calls / answered_calls) * 100.0, 2) if answered_calls > 0 else 0.0
+    my_estimated_savings_inr = round((ip_free_seconds / 60.0) * 0.35, 4)
+
+    ari_raw = ari_orchestrator.status()
+    settings = get_settings()
+    return {
+        "account_code": acct,
+        "trunk_mode": settings.trunk_mode,
+        "ari_enabled": bool(ari_raw.get("enabled", False)),
+        "ari_connected": bool(ari_raw.get("connected", False)),
+        "my_answered_calls": answered_calls,
+        "my_ip_free_calls": ip_free_calls,
+        "my_ip_free_seconds": ip_free_seconds,
+        "my_carrier_calls": carrier_calls,
+        "my_ip_offload_ratio_pct": my_ip_offload_ratio_pct,
+        "my_estimated_savings_inr": my_estimated_savings_inr,
+    }

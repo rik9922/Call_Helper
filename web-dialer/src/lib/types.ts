@@ -177,6 +177,19 @@ export interface PathTransitionEvent {
   created_at: string;
 }
 
+export interface NetworkSummary {
+  account_code: string;
+  trunk_mode: string;
+  ari_enabled: boolean;
+  ari_connected: boolean;
+  my_answered_calls: number;
+  my_ip_free_calls: number;
+  my_ip_free_seconds: number;
+  my_carrier_calls: number;
+  my_ip_offload_ratio_pct: number;
+  my_estimated_savings_inr: number;
+}
+
 export type ConsentType =
   | "dpdp_data_processing"
   | "emergency_112_disclosure"

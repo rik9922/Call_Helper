@@ -5,3 +5,4 @@ packaging==26.4
 pluggy==1.7.0
 Pygments==2.21.1
 pytest==8.4.2
+pip-audit>=2.7.3,<3

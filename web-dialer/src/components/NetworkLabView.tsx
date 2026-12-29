@@ -3,7 +3,8 @@
 import { useEffect, useState } from "react";
 import { Globe, RefreshCw, Shield, Wifi } from "lucide-react";
 import { api } from "@/lib/api";
-import type { EnumRecord, PathTransitionEvent } from "@/lib/types";
+import { continuityBadgeLabel, formatInrSavings, formatOffloadPct } from "@/lib/networkMetrics";
+import type { EnumRecord, NetworkSummary, PathTransitionEvent } from "@/lib/types";
 import type { SipPhoneApi } from "@/lib/useSipPhone";
 
 interface NetworkLabViewProps {
@@ -14,11 +15,19 @@ export function NetworkLabView({ phone }: NetworkLabViewProps) {
   const [apiStatus, setApiStatus] = useState<string>("checking…");
   const [enumRecords, setEnumRecords] = useState<EnumRecord[]>([]);
   const [transitions, setTransitions] = useState<PathTransitionEvent[]>([]);
+  const [summary, setSummary] = useState<NetworkSummary | null>(null);
 
   const loadTransitions = () => {
     api
       .getPathTransitions(20)
       .then((res) => setTransitions(res.transitions || []))
+      .catch(() => {});
+  };
+
+  const loadSummary = () => {
+    api
+      .getNetworkSummary()
+      .then((res) => setSummary(res))
       .catch(() => {});
   };
 
@@ -46,10 +55,20 @@ export function NetworkLabView({ phone }: NetworkLabViewProps) {
         if (!cancelled) setTransitions(res.transitions || []);
       })
       .catch(() => {});
+    api
+      .getNetworkSummary()
+      .then((res) => {
+        if (!cancelled) setSummary(res);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, []);
+
+  const ariBadge = summary
+    ? continuityBadgeLabel(summary.ari_enabled, summary.ari_connected)
+    : { label: "Loading…", healthy: false };
 
   return (
     <div className="space-y-6">
@@ -78,6 +97,57 @@ export function NetworkLabView({ phone }: NetworkLabViewProps) {
           <p className="mt-1 text-xs font-mono text-slate-500 truncate">
             {phone.iceServers.map((s) => (Array.isArray(s.urls) ? s.urls[0] : s.urls)).join(", ") || "-"}
           </p>
+        </div>
+      </section>
+
+      <section
+        data-testid="network-continuity-card"
+        className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">Live Continuity & Personal Offload Summary</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Row-scoped to your account (estimated ₹0.35/min retail PSTN savings for answered free-IP minutes).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={loadSummary}
+            className="px-3 py-1.5 text-xs font-medium border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-lg inline-flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Refresh
+          </button>
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3">
+            <p className="text-[11px] uppercase tracking-wider text-slate-500 font-medium">ARI Continuity</p>
+            <p className={`mt-1 inline-flex px-2 py-0.5 rounded-full font-semibold ${ariBadge.healthy ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}`}>
+              {ariBadge.label}
+            </p>
+          </div>
+          <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3">
+            <p className="text-[11px] uppercase tracking-wider text-slate-500 font-medium">Active Trunk Mode</p>
+            <p className="mt-1 font-mono font-semibold text-slate-900">{summary?.trunk_mode ?? "-"}</p>
+          </div>
+          <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3">
+            <p className="text-[11px] uppercase tracking-wider text-slate-500 font-medium">My IP Offload</p>
+            <p className="mt-1 font-mono font-semibold text-slate-900 tabular-nums">
+              {summary ? formatOffloadPct(summary.my_ip_offload_ratio_pct) : "-"}
+            </p>
+            <p className="text-[11px] text-slate-500 tabular-nums">
+              {summary ? `${summary.my_ip_free_calls}/${summary.my_answered_calls} answered free IP` : "—"}
+            </p>
+          </div>
+          <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3">
+            <p className="text-[11px] uppercase tracking-wider text-slate-500 font-medium">Est. ₹0 IP Savings</p>
+            <p className="mt-1 font-mono font-semibold text-emerald-700 tabular-nums">
+              {summary ? formatInrSavings(summary.my_estimated_savings_inr) : "-"}
+            </p>
+            <p className="text-[11px] text-slate-500 tabular-nums">
+              {summary ? `${summary.my_ip_free_seconds}s free IP` : "—"}
+            </p>
+          </div>
         </div>
       </section>
 

@@ -116,6 +116,18 @@ def check_control_api_pytest() -> CheckResult:
     return CheckResult("2. Control-API Pytest", ok, time.monotonic() - t0, summary[:90])
 
 
+def check_control_api_pip_audit() -> CheckResult:
+    ok, dt, out = _run_shell(
+        ["docker", "run", "--rm", "callhelper-control-api-test", "pip-audit", "-r", "requirements.txt"],
+        timeout=120,
+    )
+    summary = next(
+        (ln.strip() for ln in reversed(out.splitlines()) if "No known vulnerabilities" in ln or "vulnerabilit" in ln.lower()),
+        _tail_line(out, "ok" if ok else "failed"),
+    )
+    return CheckResult("2b. Control-API pip-audit", ok, dt, summary[:90])
+
+
 def check_economics_pytest() -> CheckResult:
     ok, dt, out = _run_shell(
         [
@@ -328,6 +340,8 @@ def check_hygiene_and_logs(check_adb_empty: bool = False) -> CheckResult:
         issues.append("ast_exten_wildcard_warn")
     if "Module 'res_adsi' has been loaded" in ast_logs:
         issues.append("ast_res_adsi_warn")
+    if "CEL pgsql config file missing global section" in ast_logs:
+        issues.append("ast_cel_pgsql_warn")
 
     _, _, kam_logs = _run_shell(["docker", "logs", "callhelper-kamailio"])
     kam_errs = kam_logs.count("could not create Via header")
@@ -372,6 +386,7 @@ def main() -> int:
     results: list[CheckResult] = []
     results.append(check_stack_and_configs())
     results.append(check_control_api_pytest())
+    results.append(check_control_api_pip_audit())
     results.append(check_economics_pytest())
 
     simple_checks: list[tuple[str, list[str], Path, dict[str, str] | None]] = [
@@ -429,6 +444,7 @@ def main() -> int:
                 cdp_env = dict(os.environ)
                 cdp_env["ANDROID_CDP_URL"] = f"http://127.0.0.1:{cdp_port}"
                 cdp_checks = [
+                    ("C0. Phase 5B Real Android 4-Call (CDP HW)", ["node", "web-dialer/scripts/android-real-device-call-test.mjs"]),
                     ("C1. Phase 6 Auto-Failover (CDP HW)", ["node", "web-dialer/scripts/test-phase6-failover.mjs"]),
                     ("C2. Phase 7 1-Tap Guest Link (CDP HW)", ["node", "web-dialer/scripts/test-phase7-guest-link.mjs"]),
                     ("C3. Phase 8 Forced TURN Relay (CDP HW)", ["node", "web-dialer/scripts/test-phase8-turn-relay.mjs"]),
@@ -439,6 +455,7 @@ def main() -> int:
                     results.append(CheckResult(name, ok, dt, _tail_line(out, "ok" if ok else "failed")))
             else:
                 for name in (
+                    "C0. Phase 5B Real Android 4-Call (CDP HW)",
                     "C1. Phase 6 Auto-Failover (CDP HW)",
                     "C2. Phase 7 1-Tap Guest Link (CDP HW)",
                     "C3. Phase 8 Forced TURN Relay (CDP HW)",

@@ -69,6 +69,7 @@ const nextConfig: NextConfig = {
       "/api/v1/devices/push-token/:deviceId",
       "/api/v1/path/evaluate",
       "/api/v1/path/transitions",
+      "/api/v1/network/summary",
     ];
     return [
       ...allowedPaths.map((source) => ({
